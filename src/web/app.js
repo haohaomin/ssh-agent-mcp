@@ -1,3 +1,4 @@
+import { transferPanel } from './transfers.js';
 import { ActivityPanel } from './activity.js';
 import { terminalChunk, terminalText, parseJobs, selectSession, sessionIdentity } from './ui-model.js';
 const root = document.querySelector('#app');
@@ -35,6 +36,7 @@ const fail = error => {
   const message = error.message || String(error);
   say(`操作失败：${message.includes('File hash differs') ? '远端文件已被其他操作修改。草稿已保留，请重新读取文件并预览后再保存。' : message}`);
 };
+const loadTransfers = transferPanel({request, post, formatBytes, fail, say});
 const activeServer = () => state.servers.find(server => server.name === state.host);
 const connectionName = () => state.host || undefined;
 const dirty = () => state.draft !== state.original;
@@ -70,14 +72,15 @@ function resetFile() {
 function setView(view) {
   state.view = view;
   sessionStorage.setItem('ssh-agent-view', view);
-  const titles = { overview: '概览', activity: '操作记录', terminal: '终端会话', files: '文件管理', tasks: '后台任务', forwards: '端口转发' };
+  const titles = { overview: '概览', activity: '操作记录', terminal: '终端会话', files: '文件管理', transfers: '中转文件', tasks: '后台任务', forwards: '端口转发' };
   $('#page-title').textContent = titles[view];
   $$('.nav button').forEach(button => button.setAttribute('aria-current', button.dataset.view === view ? 'page' : 'false'));
   $$('.view').forEach(panel => { panel.hidden = panel.id !== `view-${view}`; });
-  $('#host-bar').hidden = ['overview', 'activity'].includes(view); $('#details').hidden = true;
+  $('#host-bar').hidden = ['overview', 'activity', 'transfers'].includes(view); $('#details').hidden = true;
   refreshView().catch(fail);
 }
 async function refreshView() {
+  if (state.view === 'transfers') return loadTransfers();
   if (!state.host) return;
   if (state.view === 'terminal') await loadSessions();
   if (state.view === 'files') await loadFiles(state.directory);
@@ -434,6 +437,7 @@ const navigationIcons = {
   activity:'<path d="M8 6h12M8 12h12M8 18h12M3 6h.01M3 12h.01M3 18h.01"/>',
   terminal:'<path d="m4 6 6 6-6 6m9 0h7"/>',
   files:'<path d="M3 6h7l2 3h9v11H3Z"/>',
+  transfers:'<path d="M7 20V4m-5 5 5-5 5 5m5-5v16m-5-5 5 5 5-5"/>',
   tasks:'<rect x="3" y="3" width="18" height="18" rx="4"/><path d="m10 8 6 4-6 4Z"/>',
   forwards:'<path d="M3 8h18m-5-5 5 5-5 5M21 16H3m5-5-5 5 5 5"/>',
 };

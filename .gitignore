@@ -26,3 +26,6 @@ id_ed25519*
 /connections*.json
 /config.local.*
 *.tgz
+
+# Local SSH transfer files
+/transfers/

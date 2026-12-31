@@ -1,8 +1,10 @@
+import { directorySettings, transferDirectoryFiles, type FilePair } from './directory-transfer.js';
 import { loadRedactionValues, installRedactionValues, redactText, redactValue, redactionContextBytes, redactByteSlice } from '../utils/output-redaction.js';
 import { withResourceLock } from '../utils/resource-lock.js';
-import { cleanupExecLogs } from './exec-log-retention.js';
+import { checkedTransfer, publishDownload, type TransferOptions } from './local-transfer.js';
+import { execLogWritten } from './exec-log-retention.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { newExecutionResult, StepEventDecoder, type ExecutionResult } from '../utils/execution-result.js';
+import { newExecutionResult, StepEventDecoder, outputModes, type ExecutionResult, type OutputMode } from '../utils/execution-result.js';
 import { assertUnrestricted, validateExecutionPolicy, actionCommand } from '../utils/execution-policy.js';
 import { DurableSessions, stateDirectory } from "./durable-sessions.js";
 import type { ActivityMonitor } from "./activity-monitor.js";
@@ -24,10 +26,13 @@ import { buildStepsScript, withRemoteEnvironment } from "../utils/exec-script.js
 import {
   assertValidJobId,
   buildJobKillScript,
+  buildIdleJobProbe,
   buildJobListScript,
   buildJobStartScript,
   buildJobStatusScript,
   generateJobId,
+  type JobReadOptions,
+  type JobSnapshot,
 } from "../utils/remote-jobs.js";
 import fs from "fs";
 import path from "path";
@@ -55,6 +60,7 @@ type RunCommandOptions = {
   interpreter?: "bash" | "sh" | "python3";
   sudo?: boolean;
   maxBytes?: number;
+  outputMode?: OutputMode;
   failFast?: boolean;
   steps?: string[];
   stopOnError?: boolean;
@@ -717,6 +723,7 @@ export class SSHConnectionManager {
 
   /** Typed transport outcome, with the legacy string API retained for existing callers. */
   public async executeCommandDetailed(cmdString: string | undefined, directory?: string, name?: string, options: RunCommandOptions = {}): Promise<ExecutionResult> {
+    const startedAt = performance.now();
     const result = newExecutionResult(options.steps?.length);
     result.connectionName = name ?? this.defaultName;
     return this.executionContext.run({result, stepToken: randomUUID().replaceAll('-', ''), phase: 'validation'}, async () => {
@@ -736,6 +743,7 @@ export class SSHConnectionManager {
         if (step.status === 'running') step.status = 'unknown';
         if (step.status === 'not_started' && anyStarted && result.completed) step.status = 'skipped';
       }
+      result.elapsedMs = Math.round(performance.now() - startedAt);
       return redactValue(result);
     });
   }
@@ -752,6 +760,9 @@ export class SSHConnectionManager {
     if (options.maxBytes !== undefined && (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0)) {
       throw new ToolError("COMMAND_VALIDATION_FAILED", "maxBytes must be a positive safe integer", false);
     }
+    if (options.outputMode !== undefined && !outputModes.includes(options.outputMode)) {
+      throw new ToolError("COMMAND_VALIDATION_FAILED", "outputMode must be " + outputModes.join(', '), false);
+    }
     try {
       const output = await this.runCommandInternal(
         cmdString,
@@ -759,11 +770,19 @@ export class SSHConnectionManager {
         name,
         options,
       );
-      return this.applyOutputBudget(output, options.maxBytes);
+      if (options.outputMode === 'onError') {
+        const result = this.executionContext.getStore()?.result;
+        if (result) {
+          result.outputBytes = Buffer.byteLength(redactText(output));
+          result.outputSuppressed = true;
+        }
+        return '';
+      }
+      return this.applyOutputBudget(output, options.maxBytes, options.outputMode);
     } catch (error) {
       if (
         error instanceof ToolError &&
-        options.maxBytes !== undefined &&
+        (options.maxBytes !== undefined || this.executionContext.getStore()) &&
         (error.commandRan ||
           (error.code === "COMMAND_EXECUTION_ERROR" && error.resultSuffix !== "") ||
           error.code === "OUTPUT_LIMIT_EXCEEDED" ||
@@ -771,7 +790,7 @@ export class SSHConnectionManager {
       ) {
         throw new ToolError(
           error.code,
-          this.applyOutputBudget(error.message, options.maxBytes, error.resultSuffix),
+          this.applyOutputBudget(error.message, options.maxBytes, options.outputMode, error.resultSuffix),
           error.retriable,
           error.commandRan,
           error.resultSuffix,
@@ -786,28 +805,20 @@ export class SSHConnectionManager {
    * hard capture limit that aborts an unbounded command; a truncated result is
    * also written to the private state directory so no captured output is lost.
    */
-  private applyOutputBudget(output: string, maxBytes?: number, resultSuffix = ""): string {
+  private applyOutputBudget(output: string, maxBytes?: number, mode: OutputMode = 'headTail', resultSuffix = ""): string {
     output = redactText(output);
     resultSuffix = redactText(resultSuffix);
-    if (maxBytes === undefined) {
-      return output;
-    }
-    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
-      throw new ToolError(
-        "COMMAND_VALIDATION_FAILED",
-        `maxBytes must be a positive integer, got: ${String(maxBytes)}`,
-        false,
-      );
-    }
-
-    const fullOutput = Buffer.from(output, "utf8");
-    const body = resultSuffix && output.endsWith(resultSuffix)
-      ? Buffer.from(output.slice(0, -resultSuffix.length).replace(/\n$/, ''), "utf8")
-      : fullOutput;
     // Transport status is outside the payload budget, including at tiny limits.
-    if (body.length <= maxBytes) return output;
-
+    const bodyText = resultSuffix && output.endsWith(resultSuffix)
+      ? output.slice(0, -resultSuffix.length).replace(/\n$/, '')
+      : output;
     const result = this.executionContext.getStore()?.result;
+    const size = Buffer.byteLength(bodyText);
+    if (result) result.outputBytes = size;
+    if (maxBytes === undefined || size <= maxBytes) return output;
+
+    const fullOutput = Buffer.from(output, 'utf8');
+    const body = fullOutput.subarray(0, size);
     if (result) result.truncated = true;
     let storageNotice: string;
     try {
@@ -819,8 +830,7 @@ export class SSHConnectionManager {
       fs.writeFileSync(fullOutputPath, fullOutput, { flag: "wx", mode: 0o600 });
       if (result) result.fullOutputPath = fullOutputPath;
       storageNotice = `full output: ${fullOutputPath}`;
-      // Retention failure cannot turn a completed remote command into a replayable error.
-      try { cleanupExecLogs({dryRun:false,protectPath:fullOutputPath}); } catch { /* Manual cleanup can report filesystem errors. */ }
+      execLogWritten(fullOutputPath);
     } catch (error) {
       // The remote operation has already completed. A local storage failure
       // must not replace its result or encourage replay of a side effect.
@@ -829,7 +839,7 @@ export class SSHConnectionManager {
     }
 
 
-    const headBudget = Math.floor(maxBytes / 2);
+    const headBudget = mode === 'head' ? maxBytes : mode === 'tail' ? 0 : Math.floor(maxBytes / 2);
     const tailBudget = maxBytes - headBudget;
     const headLength = utf8SafeHeadLength(body, headBudget);
     const tailStart = Math.max(headLength, utf8SafeTailStart(body, tailBudget));
@@ -931,7 +941,7 @@ export class SSHConnectionManager {
     return resolvedPath;
   }
 
-  private getAllowedLocalRoots(name?: string): string[] {
+  public getAllowedLocalRoots(name?: string): string[] {
     const config = this.getConfig(name);
     return [process.cwd(), ...(config.allowedLocalPaths || [])]
       .filter((allowedPath) => allowedPath.trim().length > 0)
@@ -1018,47 +1028,57 @@ export class SSHConnectionManager {
     remotePath: string,
     name?: string,
     timeoutOverrideMs?: number,
+    options: TransferOptions = {},
   ): Promise<string> {
     const config = this.getConfig(name);
     this.assertSftpAllowed(config);
-    if (this.getTransportMode(config) === "shell") {
-      throw new ToolError(
-        "UNSUPPORTED_IN_SHELL_MODE",
-        "Current bastion shell mode does not support SFTP upload/download.",
-        false,
-      );
-    }
 
     const validatedLocalPath = this.validateLocalPath(localPath, name, "read");
-    let validatedRemotePath = this.validateRemotePath(remotePath, name);
+    const validatedRemotePath = this.validateRemotePath(remotePath, name);
 
-    const localStats = await fs.promises
-      .stat(validatedLocalPath)
-      .catch(() => undefined);
-    if (localStats?.isDirectory()) {
-      return this.uploadDirectory(validatedLocalPath, validatedRemotePath, name, timeoutOverrideMs);
+    const localStats = await fs.promises.stat(validatedLocalPath).catch(error => {
+      throw new ToolError("LOCAL_FILE_READ_FAILED", `Failed to read local file: ${error.message}`);
+    });
+    if (localStats.isDirectory()) {
+      if (options.verifySha256 || options.resumable || options.transferId) {
+        throw new ToolError("COMMAND_VALIDATION_FAILED", "Verification and resume require a single regular file");
+      }
+      return this.uploadDirectory(validatedLocalPath, validatedRemotePath, name, timeoutOverrideMs, options);
     }
 
-    const client = await this.ensureConnected(name);
-    const sftpTimeoutMs = this.getSftpTimeoutMs(config, timeoutOverrideMs);
-    const sftp = await this.openSftpWithTimeout(
-      client,
-      sftpTimeoutMs,
-      `SFTP open timed out after ${sftpTimeoutMs}ms`,
-    );
+    const { sftp } = await this.openSftpFor(name, timeoutOverrideMs);
 
     try {
-      validatedRemotePath = await this.resolveRemotePath(sftp, validatedRemotePath, name, true);
+      return await this.uploadFile(sftp, validatedLocalPath, validatedRemotePath, name, timeoutOverrideMs, options);
+    } finally {
+      this.closeSftp(sftp);
+    }
+  }
+
+  private async uploadFile(
+    sftp: SFTPWrapper, localPath: string, remotePath: string, name: string | undefined,
+    timeoutOverrideMs: number | undefined, options: TransferOptions,
+  ): Promise<string> {
+    const config = this.getConfig(name);
+    const validatedLocalPath = this.validateLocalPath(localPath, name, "read");
+    try {
+      const validatedRemotePath = await this.resolveRemotePath(sftp, remotePath, name, true);
+      if (options.verifySha256 || options.resumable || options.transferId) {
+        const info = await checkedTransfer(this, sftp, 'upload', validatedLocalPath, validatedRemotePath, name, options,
+          size => this.getSftpTimeoutMs(config, timeoutOverrideMs, size));
+        options.onFile?.(validatedLocalPath, remotePath, info);
+        return "File uploaded successfully";
+      }
       const localSize = await this.getLocalSizeForFastTransfer(
         validatedLocalPath,
       );
       const transferTimeoutMs = this.getSftpTimeoutMs(config, timeoutOverrideMs, localSize);
 
-      if (localSize === undefined) {
+      if (localSize === undefined || options.overwrite === false) {
         await this.withTimeout(
           pipeline(
             fs.createReadStream(validatedLocalPath),
-            sftp.createWriteStream(validatedRemotePath),
+            sftp.createWriteStream(validatedRemotePath, options.overwrite === false ? { flags: "wx" } : {}),
           ),
           transferTimeoutMs,
           () => this.closeSftp(sftp),
@@ -1086,6 +1106,7 @@ export class SSHConnectionManager {
           transferTimeoutMs,
         );
       }
+      options.onFile?.(validatedLocalPath, remotePath);
       return "File uploaded successfully";
     } catch (error) {
       if (error instanceof ToolError) {
@@ -1103,8 +1124,6 @@ export class SSHConnectionManager {
         `File upload failed: ${(error as Error).message}`,
         true,
       );
-    } finally {
-      this.closeSftp(sftp);
     }
   }
 
@@ -1116,67 +1135,69 @@ export class SSHConnectionManager {
     localPath: string,
     name?: string,
     timeoutOverrideMs?: number,
+    options: TransferOptions = {},
   ): Promise<string> {
     const config = this.getConfig(name);
     this.assertSftpAllowed(config);
-    if (this.getTransportMode(config) === "shell") {
-      throw new ToolError(
-        "UNSUPPORTED_IN_SHELL_MODE",
-        "Current bastion shell mode does not support SFTP upload/download.",
-        false,
-      );
-    }
 
     const validatedLocalPath = this.validateLocalPath(localPath, name, "write");
-    let validatedRemotePath = this.validateRemotePath(remotePath, name);
-    const client = await this.ensureConnected(name);
+    const validatedRemotePath = this.validateRemotePath(remotePath, name);
+    const { sftp } = await this.openSftpFor(name, timeoutOverrideMs);
+    try {
+      return await this.downloadEntry(sftp, validatedRemotePath, validatedLocalPath, name, timeoutOverrideMs, options);
+    } finally {
+      this.closeSftp(sftp);
+    }
+  }
+
+  private async downloadEntry(
+    sftp: SFTPWrapper, remotePath: string, localPath: string, name: string | undefined,
+    timeoutOverrideMs: number | undefined, options: TransferOptions, child = false,
+  ): Promise<string> {
+    const config = this.getConfig(name);
+    const validatedLocalPath = this.validateLocalPath(localPath, name, "write");
     const sftpTimeoutMs = this.getSftpTimeoutMs(config, timeoutOverrideMs);
-    const sftp = await this.openSftpWithTimeout(
-      client,
-      sftpTimeoutMs,
-      `SFTP open timed out after ${sftpTimeoutMs}ms`,
-    );
-    const tempLocalPath = `${validatedLocalPath}.tmp-${process.pid}-${Date.now()}-${Math.random()
-      .toString(16)
-      .slice(2)}`;
+    const tempLocalPath = path.join(path.dirname(validatedLocalPath), `.ssh-mcp-tmp-${randomUUID()}`);
+    let created = false;
 
     try {
-      validatedRemotePath = await this.resolveRemotePath(sftp, validatedRemotePath, name, false);
-      const remoteStats = await this.statRemote(sftp, validatedRemotePath).catch(
-        () => undefined,
-      );
+      const validatedRemotePath = await this.resolveRemotePath(sftp, remotePath, name, false);
+      if (options.verifySha256 || options.resumable || options.transferId) {
+        const info = await checkedTransfer(this, sftp, 'download', validatedLocalPath, validatedRemotePath, name, options,
+          size => this.getSftpTimeoutMs(config, timeoutOverrideMs, size));
+        options.onFile?.(validatedLocalPath, remotePath, info);
+        return "File downloaded successfully";
+      }
+      const remoteStats = await this.downloadStats(sftp, validatedRemotePath, sftpTimeoutMs);
       if (remoteStats?.isDirectory()) {
+        if (child) throw new ToolError("SFTP_ERROR", "Remote file changed to a directory during download");
         return await this.downloadDirectory(
           sftp,
           validatedRemotePath,
           validatedLocalPath,
           name,
           timeoutOverrideMs,
+          options,
         );
       }
 
-      const remoteSize = await this.getRemoteSizeForFastTransfer(
-        sftp,
-        validatedRemotePath,
-        sftpTimeoutMs,
-      );
+      const remoteSize = remoteStats?.isFile() && remoteStats.size >= SFTP_FAST_TRANSFER_MIN_BYTES
+        ? remoteStats.size : undefined;
       const transferTimeoutMs = this.getSftpTimeoutMs(config, timeoutOverrideMs, remoteSize);
 
+      await fs.promises.writeFile(tempLocalPath, "", { flag: "wx", mode: 0o600 });
+      created = true;
       if (remoteSize === undefined) {
         await this.withTimeout(
           pipeline(
             sftp.createReadStream(validatedRemotePath),
-            fs.createWriteStream(tempLocalPath, { flags: "wx" }),
+            fs.createWriteStream(tempLocalPath, { flags: "r+" }),
           ),
           transferTimeoutMs,
           () => this.closeSftp(sftp),
           `SFTP download timed out after ${transferTimeoutMs}ms`,
         );
       } else {
-        // fastGet opens the destination with "w", which would drop the
-        // exclusive-create guarantee the streaming path gets from "wx".
-        // Claiming the temp name first keeps it.
-        await fs.promises.writeFile(tempLocalPath, "", { flag: "wx" });
         await this.withTimeout(
           new Promise<void>((resolve, reject) => {
             sftp.fastGet(
@@ -1197,10 +1218,11 @@ export class SSHConnectionManager {
           transferTimeoutMs,
         );
       }
-      await fs.promises.rename(tempLocalPath, validatedLocalPath);
+      await publishDownload(tempLocalPath, validatedLocalPath, options.overwrite);
+      options.onFile?.(validatedLocalPath, remotePath);
       return "File downloaded successfully";
     } catch (error) {
-      await this.unlinkIfExists(tempLocalPath);
+      if (created) await this.unlinkIfExists(tempLocalPath);
       if (error instanceof ToolError) {
         throw error;
       }
@@ -1219,8 +1241,6 @@ export class SSHConnectionManager {
         `File download failed: ${(error as Error).message}`,
         true,
       );
-    } finally {
-      this.closeSftp(sftp);
     }
   }
 
@@ -1428,7 +1448,7 @@ export class SSHConnectionManager {
   }
 
   /**
-   * Upload a local directory tree file by file, reusing the single-file path
+   * Upload a local directory tree on one channel, reusing the single-file path
    * (path validation, fast transfer, timeouts). Symlinks are skipped.
    */
   private async uploadDirectory(
@@ -1436,8 +1456,10 @@ export class SSHConnectionManager {
     remoteDir: string,
     name?: string,
     timeoutOverrideMs?: number,
+    options: TransferOptions = {},
   ): Promise<string> {
-    const files: Array<{ local: string; remote: string }> = [];
+    const settings = directorySettings(options);
+    const files: FilePair[] = [];
     const dirs: string[] = [remoteDir];
     let skipped = 0;
 
@@ -1446,6 +1468,7 @@ export class SSHConnectionManager {
         withFileTypes: true,
       })) {
         const localChild = path.join(local, entry.name);
+        if (settings.skip(path.relative(localDir, localChild).split(path.sep).join('/'), entry.name)) continue;
         const remoteChild = path.posix.join(remote, entry.name);
         if (entry.isDirectory()) {
           dirs.push(remoteChild);
@@ -1466,49 +1489,43 @@ export class SSHConnectionManager {
     };
     await walk(localDir, remoteDir);
 
-    const { sftp, key, timeoutMs } = await this.openSftpFor(name);
+    const { sftp, timeoutMs } = await this.openSftpFor(name, timeoutOverrideMs);
     try {
-      for (const dir of dirs) {
-        const validatedDir = await this.resolveRemotePath(sftp, dir, name, true);
-        await this.withTimeout(
-          this.mkdirRemote(sftp, validatedDir),
-          timeoutMs,
-          () => this.closeSftp(sftp),
-          `SFTP mkdir timed out after ${timeoutMs}ms`,
+      try {
+        for (const dir of dirs) {
+          const validatedDir = await this.resolveRemotePath(sftp, dir, name, true);
+          await this.withTimeout(
+            this.mkdirRemote(sftp, validatedDir),
+            timeoutMs,
+            () => this.closeSftp(sftp),
+            `SFTP mkdir timed out after ${timeoutMs}ms`,
+          );
+        }
+      } catch (error) {
+        if (error instanceof ToolError) {
+          throw error;
+        }
+        throw new ToolError(
+          "SFTP_ERROR",
+          `Creating remote directory failed: ${(error as Error).message}`,
+          true,
         );
       }
-    } catch (error) {
-      if (error instanceof ToolError) {
-        throw error;
-      }
-      throw new ToolError(
-        "SFTP_ERROR",
-        `Creating remote directory failed: ${(error as Error).message}`,
-        true,
-      );
+
+      await transferDirectoryFiles(files, settings.concurrency, 'upload', file =>
+        this.uploadFile(sftp, file.local, file.remote, name, timeoutOverrideMs, options));
     } finally {
       this.closeSftp(sftp);
     }
-
-    for (const file of files) {
-      try {
-        await this.upload(file.local, file.remote, name, timeoutOverrideMs);
-      } catch (error) {
-        throw new ToolError(
-          (error as ToolError).code ?? "SFTP_ERROR",
-          `Uploaded ${files.indexOf(file)} of ${files.length} files before failing on ${file.local}: ${(error as Error).message}`,
-          (error as ToolError).retriable ?? true,
-        );
-      }
-    }
+    options.onDirectory?.({concurrency: settings.concurrency, excluded: settings.excluded, skipped});
     return `Directory uploaded: ${files.length} files to ${remoteDir}${
       skipped ? ` (${skipped} non-regular entries such as symlinks skipped)` : ""
     }`;
   }
 
   /**
-   * Download a remote directory tree file by file, reusing the single-file
-   * path. `sftp` is the caller's already open session, used only for listing.
+   * Download a remote directory tree on one channel, reusing the single-file
+   * path. `sftp` is the caller's already open session, shared for the listing and every file.
    */
   private async downloadDirectory(
     sftp: SFTPWrapper,
@@ -1516,11 +1533,12 @@ export class SSHConnectionManager {
     localDir: string,
     name?: string,
     timeoutOverrideMs?: number,
+    options: TransferOptions = {},
   ): Promise<string> {
-    const files: Array<{ remote: string; local: string }> = [];
+    const settings = directorySettings(options);
+    const files: FilePair[] = [];
     const localDirs: string[] = [localDir];
     let skipped = 0;
-    const key = name || this.defaultName;
     const timeoutMs = this.getSftpTimeoutMs(this.getConfig(name), timeoutOverrideMs);
 
     const walk = async (remote: string, local: string): Promise<void> => {
@@ -1545,6 +1563,7 @@ export class SSHConnectionManager {
         }
         const remoteChild = path.posix.join(remote, filename);
         const localChild = path.join(local, filename);
+        if (settings.skip(path.relative(localDir, localChild).split(path.sep).join('/'), filename)) continue;
         if (attrs.isDirectory()) {
           localDirs.push(localChild);
           await walk(remoteChild, localChild);
@@ -1569,17 +1588,9 @@ export class SSHConnectionManager {
       const validatedDir = this.validateLocalPath(dir, name, "write");
       await fs.promises.mkdir(validatedDir, { recursive: true });
     }
-    for (const file of files) {
-      try {
-        await this.download(file.remote, file.local, name, timeoutOverrideMs);
-      } catch (error) {
-        throw new ToolError(
-          (error as ToolError).code ?? "SFTP_ERROR",
-          `Downloaded ${files.indexOf(file)} of ${files.length} files before failing on ${file.remote}: ${(error as Error).message}`,
-          (error as ToolError).retriable ?? true,
-        );
-      }
-    }
+    await transferDirectoryFiles(files, settings.concurrency, 'download', file =>
+      this.downloadEntry(sftp, file.remote, file.local, name, timeoutOverrideMs, options, true));
+    options.onDirectory?.({concurrency: settings.concurrency, excluded: settings.excluded, skipped});
     return `Directory downloaded: ${files.length} files to ${localDir}${
       skipped ? ` (${skipped} non-regular entries such as symlinks skipped)` : ""
     }`;
@@ -1615,36 +1626,24 @@ export class SSHConnectionManager {
     });
   }
 
-  /**
-   * Size to hand to the concurrent transfer path, or undefined to stay on the
-   * streaming path. Anything unexpected — a missing file, a directory, a
-   * server without stat support — falls back so the streaming path reports the
-   * same error it reports today.
-   */
-  private async getRemoteSizeForFastTransfer(
+  /** Use a single bounded stat for directory detection and fast transfer sizing. */
+  private async downloadStats(
     sftp: SFTPWrapper,
     remotePath: string,
     timeoutMs: number,
-  ): Promise<number | undefined> {
-    let stats: Stats;
+  ): Promise<Stats | undefined> {
     try {
-      stats = await this.withTimeout(
+      return await this.withTimeout(
         this.statRemote(sftp, remotePath),
         timeoutMs,
         () => this.closeSftp(sftp),
         `SFTP stat timed out after ${timeoutMs}ms`,
       );
     } catch (error) {
-      // A timeout closes the SFTP channel, so it has to surface.
-      if (error instanceof ToolError) {
-        throw error;
-      }
+      // A timeout closes the channel. Servers without stat can still stream.
+      if (error instanceof ToolError) throw error;
       return undefined;
     }
-
-    return stats.isFile() && stats.size >= SFTP_FAST_TRANSFER_MIN_BYTES
-      ? stats.size
-      : undefined;
   }
 
   private async getLocalSizeForFastTransfer(
@@ -2544,10 +2543,10 @@ export class SSHConnectionManager {
 
   public async jobStatus(
     jobId: string,
-    options: { offset?: number; tailBytes?: number; maxBytes?: number },
+    options: JobReadOptions,
     name?: string,
   ): Promise<string> {
-    if (redactionContextBytes()) return (await this.jobStatusDetailed(jobId, options, name)).output;
+    if (redactionContextBytes() || options.waitMs || options.previousTotalBytes !== undefined) return (await this.jobStatusDetailed(jobId, options, name)).output;
     this.assertJobId(jobId);
     const maxBytes = options.maxBytes ?? DEFAULT_JOB_OUTPUT_BYTES;
     return this.runJobScript(
@@ -2560,13 +2559,31 @@ export class SSHConnectionManager {
     );
   }
 
-  public async jobStatusDetailed(jobId: string, options: {offset?: number; tailBytes?: number; maxBytes?: number}, name?: string) {
+  public async unchangedJobs(jobs: JobSnapshot[], name: string): Promise<Set<number>> {
+    const unchanged = new Set<number>();
+    const config = this.getConfig(name);
+    // The probe is optional. Shared shells and very small capture limits use
+    // their normal per-job path to avoid interfering with interactive commands.
+    const cap = this.getMaxOutputBytes(config);
+    if (this.getTransportMode(config) === 'shell' || (cap && cap < 1024)) return unchanged;
+    const token = randomUUID().replaceAll('-', '');
+    const output = await this.runJobScript(buildIdleJobProbe(jobs, token), name);
+    const lines = new Set(output.split(/\r?\n/));
+    if (!lines.has(token + ':done')) return unchanged;
+    jobs.forEach((_, index) => {
+      if (lines.has(token + ':' + index)) unchanged.add(index);
+    });
+    return unchanged;
+  }
+
+  public async jobStatusDetailed(jobId: string, options: JobReadOptions, name?: string) {
     this.assertJobId(jobId);
     const token = `__MCP_JOB_${randomUUID().replaceAll('-', '')}__`;
     const context = redactionContextBytes();
     const script = buildJobStatusScript(jobId, {...options, tailBytes: options.tailBytes ?? 8192, maxBytes: options.maxBytes ?? DEFAULT_JOB_OUTPUT_BYTES, metadataToken: token, redactionContextBytes: context});
     let text: string;
-    try { text = await this.jobReadContext.run(context > 0, () => this.runJobScript(script, name)); }
+    const timeout = 20000 + (options.waitMs ?? 0);
+    try { text = await this.jobReadContext.run(context > 0, () => this.runJobScript(script, name, timeout)); }
     catch (error) {
       if (!context) throw error;
       const failure = toToolError(error, 'COMMAND_EXECUTION_ERROR');
@@ -2587,7 +2604,8 @@ export class SSHConnectionManager {
       const encoded = output.slice(marker + 5).replace(/\s/g, '');
       if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) throw new ToolError('COMMAND_EXECUTION_ERROR', 'Invalid job output encoding; output suppressed');
       const body = Buffer.from(encoded, 'base64');
-      if (body.length !== Math.min(total, to + context) - readStart) throw new ToolError('COMMAND_EXECUTION_ERROR', 'Incomplete job output context; output suppressed');
+      const expected = to === from ? 0 : Math.min(total, to + context) - readStart;
+      if (body.length !== expected) throw new ToolError('COMMAND_EXECUTION_ERROR', 'Incomplete job output context; output suppressed');
       output = output.slice(0, marker + 5) + redactByteSlice(body, from - readStart, to - readStart);
     }
     return {connectionName: name ?? this.defaultName, jobId, state, exitCode: number(code), pid: number(pid), elapsedSeconds: number(elapsed),
@@ -2761,7 +2779,7 @@ export class SSHConnectionManager {
         options.env,
         options.sudo,
       );
-      return this.runShellCommand(commandToRun, directory, key, timeout);
+      return this.runShellCommand(commandToRun, directory, key, timeout, options.outputMode !== 'onError');
     }
 
     return this.runExecCommand(
@@ -2809,7 +2827,10 @@ export class SSHConnectionManager {
     }
 
     const maxOutputBytes = this.getMaxOutputBytes(config);
-    const reportOutput = this.jobReadContext.getStore() ? undefined : this.activity?.log.outputReporter();
+    // SSH stream events can run in the connection's async context, so capture
+    // this request's raw job metadata mode before dispatch.
+    const rawJobRead = this.jobReadContext.getStore();
+    const reportOutput = rawJobRead || options.outputMode === 'onError' ? undefined : this.activity?.log.outputReporter();
 
     return new Promise<string>((resolve, reject) => {
       let openTimeoutId: NodeJS.Timeout | undefined;
@@ -2825,10 +2846,14 @@ export class SSHConnectionManager {
         }
       };
 
+      // Native exec opens synchronously unless it is waiting for a local mux
+      // slot. Cancelling that wait must leave the shared master and peers alive.
+      const queue = config.backend === 'openssh' ? new AbortController() : undefined;
       client.exec(
         commandToRun,
         {
-          pty: this.jobReadContext.getStore() || options.action !== undefined || scriptMode || Object.keys(options.envFromRemoteFiles || {}).length > 0
+          ...(queue ? {queueSignal:queue.signal} : {}),
+          pty: rawJobRead || options.action !== undefined || scriptMode || Object.keys(options.envFromRemoteFiles || {}).length > 0
             ? false
             : config.pty !== undefined
               ? config.pty
@@ -2866,6 +2891,7 @@ export class SSHConnectionManager {
           if (execution) execution.phase = 'execution';
           let data = "";
           let errorData = "";
+          const readPreview = () => this.formatCommandSuccess(data, errorData);
           let exitCode: number | undefined;
           let exitSignal: string | undefined;
           let capturedBytes = 0;
@@ -2928,7 +2954,7 @@ export class SSHConnectionManager {
             } else {
               data += stdoutDecoder.write(chunk);
             }
-            reportOutput?.(this.formatCommandSuccess(data, errorData));
+            reportOutput?.(readPreview);
           };
 
           stream.on("data", (chunk: Buffer) => appendChunk(chunk, false));
@@ -3006,7 +3032,7 @@ export class SSHConnectionManager {
               return;
             }
 
-            resolve(this.jobReadContext.getStore() ? rawStdout : this.formatCommandSuccess(stdout, stderr));
+            resolve(rawJobRead ? rawStdout : this.formatCommandSuccess(stdout, stderr));
           });
 
           stream.on("error", (streamError: Error) => {
@@ -3067,10 +3093,12 @@ export class SSHConnectionManager {
         },
       );
 
+      if (settled || commandTimeoutId) return;
       openTimeoutId = setTimeout(() => {
         if (!settled) {
           settled = true;
-          this.invalidateConnection(key);
+          if (queue) queue.abort();
+          else this.invalidateConnection(key);
           reject(
             new ToolError(
               "COMMAND_TIMEOUT",
@@ -3297,12 +3325,13 @@ export class SSHConnectionManager {
     directory: string | undefined,
     name: string | undefined,
     timeout: number,
+    preview = true,
   ): Promise<string> {
     const key = name || this.defaultName;
     const config = this.getConfig(key);
     return this.enqueueShellCommand(key, () => {
       this.assertExecutionConfigUnchanged(key, config);
-      return this.executeShellCommand(key, cmdString, directory, timeout);
+      return this.executeShellCommand(key, cmdString, directory, timeout, preview);
     });
   }
 
@@ -3327,6 +3356,7 @@ export class SSHConnectionManager {
     cmdString: string,
     directory: string | undefined,
     timeout: number,
+    preview = true,
   ): Promise<string> {
     const stream = this.shellStreams.get(key);
     if (!stream || this.shellReady.get(key) !== true) {
@@ -3343,7 +3373,7 @@ export class SSHConnectionManager {
     const script = this.buildShellCommandScript(commandId, cmdString, directory, config.commandTemplate);
 
     const maxOutputBytes = this.getMaxOutputBytes(config);
-    const reportOutput = this.jobReadContext.getStore() ? undefined : this.activity?.log.outputReporter();
+    const reportOutput = !preview || this.jobReadContext.getStore() ? undefined : this.activity?.log.outputReporter();
 
     return new Promise<string>((resolve, reject) => {
       let settled = false;
@@ -3410,7 +3440,12 @@ export class SSHConnectionManager {
         }
 
         if (!matched) {
-          if (scanState.outputStartIndex >= 0) reportOutput?.(this.cleanShellOutput((this.shellBuffers.get(key) || '').slice(scanState.outputStartIndex).replace(/__MCP_END__[\s\S]*$/, '')));
+          if (reportOutput && scanState.outputStartIndex >= 0) {
+            // The shared buffer may already belong to another command at flush time.
+            const buffer = this.shellBuffers.get(key) || '';
+            const start = scanState.outputStartIndex;
+            reportOutput(() => this.cleanShellOutput(buffer.slice(start).replace(/__MCP_END__[\s\S]*$/, '')));
+          }
           return;
         }
 

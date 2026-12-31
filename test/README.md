@@ -1,10 +1,21 @@
 # 测试文档
 
-本项目使用 Node.js 内置的测试框架进行单元测试和集成测试。当前共 479 项，最近完整结果见 [测试报告](../docs/TEST_REPORT.md)。
+本项目使用 Node.js 内置的测试框架进行单元测试和集成测试。最近完整结果见 [测试报告](../docs/TEST_REPORT.md)。
 
 实际 SSH 集成测试需要本机 `ssh`、`ssh-keygen`、`rsync` 和 sshd（默认 `/usr/sbin/sshd`，可用 `SSH_AGENT_TEST_SSHD` 指定）。测试创建临时密钥与仅监听 loopback 的临时服务器，不连接个人配置中的服务器。真实 sshd 测试要求账户可以使用公钥登录该本机测试服务。
 
+运行 `npm run bench:commands` 可以在临时回环 sshd 上比较 8 条独立命令串行和并发执行的耗时，同时记录 1 MiB 输出处理耗时及格式化次数。
+
+运行 `npm run bench:command-load` 可在预置 1,000 份历史日志时，对 8 条短命令测量执行耗时和目录扫描次数。另测 8 个空闲任务的状态查询次数及整轮耗时，检查每项日志、退出状态和结束后的输出。
+
+运行 `npm run bench:transfers` 可以在临时回环 sshd 上测量 128 个 1 KiB 文件的上传、下载和未变更预览，并对 2,000 个中转文件测量 25 条的列表页。每项预热一次后取五次中位数，回传后逐文件比对内容。性能结果只用于同机复测，不作为 CI 耗时阈值。
+
 新增的主要集成测试：
+
+- `native-concurrency.test.js` 验证 OpenSSH 通道限额、排队超时后取消、保留正在运行和后续的命令。
+- `command-efficiency.test.js` 验证批量并发、权限、记录归属、超时优先级、输出模式和预览合并。
+- `directory-transfer.test.js` 验证并发上限、串行模式、失败后停止调度与等待在途文件。
+- `agent-files.test.js` 验证 SFTP 同步预览的元数据复用、缺失属性回退、有序分批查询和变更汇总。
 
 - `exec-deployment.test.js` / `exec-deployment-live.test.js`：命令过滤与参数预检、输出预算与落盘失败、ssh2/OpenSSH 的多行脚本、失败即停、同 shell 批量步骤、远端文件环境注入与符号链接边界，以及模拟 sudo 包装。真实 MCP stdio 全工具测试也覆盖新参数。Python 覆盖 58 行 JSON/SQL 脚本、异常与退出码、cwd/env/远端文件注入，以及超时前无缓冲输出；解释器过滤和 shell 专用参数冲突在连接前校验。
 
@@ -14,7 +25,8 @@
 
 - `web-ui-live.test.js`：两种后端的真实 HTTP 工作流，包含连接/诊断/重连、完整文本读取、哈希校验、空文件编辑、备份恢复、上传、持久会话、任务和转发；配合 HTTP 与 CLI 回归验证鉴权、跨站防护和 UI 路由。
 
-- `mcp-live-tools.test.js`：分别通过 ssh2/OpenSSH，从真实 MCP stdio 客户端调用全部 33 个工具；含超时、中文、二进制目录传输、rsync/SFTP、持久终端、任务、转发、连接诊断、配置热加载和日志清理。后台任务 HOME 被限定到临时目录。
+- `local-transfers.test.js` 覆盖中转文件保护、预览失效、HTTP 清理和两种后端的上传及下载续传。
+- `mcp-live-tools.test.js`：分别通过 ssh2/OpenSSH，从真实 MCP stdio 客户端调用全部 36 个工具；含超时、中文、二进制目录传输、rsync/SFTP、持久终端、任务、转发、连接诊断、配置热加载和日志清理。后台任务 HOME 被限定到临时目录。
 - `full-features-live.test.js`：证书认证、ProxyCommand/Match、块级差分、父进程退出后的终端恢复。
 - `auth-live-audit.test.js`：两种后端的加密私钥认证与错误主机公钥拒绝。
 - `audit-regressions.test.js`：通道进程回收、终端重开与反向转发断线清理。

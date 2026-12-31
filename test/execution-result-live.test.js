@@ -53,6 +53,21 @@ for(const backend of ['ssh2','openssh']) test(`typed execution outcomes and acti
     assert(cap.fullOutputPath);assert.equal(cap.error.code,'OUTPUT_LIMIT_EXCEEDED');
     manager.setConfig({fixture:config});
   });
+  await t.test('onError reports exits and respects the capture limit in exec and shell modes', async () => {
+    for (const transportMode of ['exec','shell']) {
+      manager.setConfig({fixture:{...config,transportMode}});
+      const success=await call({command:'printf quiet',outputMode:'onError',maxBytes:1});
+      assert.equal(success.structuredContent.output,'');assert.ok(success.structuredContent.outputSuppressed);
+      assert.equal(success.structuredContent.outputBytes,5);
+      const failed=await call({command:'printf problem; false',outputMode:'onError'});
+      assert.match(failed.structuredContent.output,/problem/);assert.equal(failed.structuredContent.outputSuppressed,false);
+    }
+    manager.setConfig({fixture:{...config,maxOutputBytes:128}});
+    const capped=await call({script:'head -c 4096 /dev/zero',outputMode:'onError'});
+    assert.ok(capped.isError);assert.ok(capped.structuredContent.captureLimitExceeded);
+    assert.equal(capped.structuredContent.outputSuppressed,false);
+    manager.setConfig({fixture:config});
+  });
   await t.test('shell transport produces typed exit status',async()=>{
     manager.setConfig({fixture:{...config,transportMode:'shell'}});
     const result=(await call({command:'false'})).structuredContent;

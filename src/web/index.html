@@ -13,6 +13,7 @@
       <button data-view="activity">≡ <span>操作记录</span></button>
       <button data-view="terminal">›_ <span>终端会话</span></button>
       <button data-view="files">□ <span>文件管理</span></button>
+      <button data-view="transfers">⇅ <span>中转文件</span></button>
       <button data-view="tasks">☷ <span>后台任务</span></button>
       <button data-view="forwards">↔ <span>端口转发</span></button>
     </nav>
@@ -87,6 +88,41 @@
     </section>
     <section id="view-terminal" class="view" hidden><div class="panel"><div class="session-tabs" id="session-tabs"></div><button id="new-session" class="outline">＋ 新建</button></div><div class="panel session-tools"><span id="session-description" class="muted">持久会话</span><div class="actions"><span id="session-mode" class="muted">未创建会话</span><button id="rename-session" class="outline">显示名称</button><button id="takeover" class="outline">启用输入</button><button id="stop-session" class="outline">停止会话</button></div></div><div id="rename-row" class="rename-row" hidden><label>显示名称 <input id="session-name" maxlength="40"></label><button id="save-name" class="outline">保存</button></div><div class="terminal panel"><pre id="terminal-output"></pre><div class="prompt"><span>$</span><input id="command" aria-label="终端命令" placeholder="请先新建会话" disabled></div><pre id="command-output"></pre></div><div class="panel-foot"><span id="input-owner">新建会话后可查看输出和发送命令</span><span>持久会话 · 多客户端共享</span></div></section>
     <section id="view-files" class="view" hidden><div class="panel file-toolbar"><input id="directory-input" aria-label="目录路径" value="."><span id="file-path" hidden>.</span><div class="actions"><button id="parent-directory" class="outline">上级</button><button id="refresh-files" class="outline">刷新</button><button id="upload-file" class="outline">上传</button></div></div><div class="file-layout panel"><div id="file-list" class="file-list"></div><div class="editor"><div class="editor-head"><strong id="file-name">选择文件</strong><span id="edit-state" class="muted">—</span></div><textarea id="file-content" spellcheck="false" aria-label="文件内容" disabled></textarea></div></div><div class="panel-foot"><span id="backup-path" class="muted"></span><button id="restore-file" class="outline" hidden>恢复上次备份</button></div><div id="file-actions" class="panel-foot" hidden><span class="muted">修改后先预览差异，再写入远端</span><button id="preview-file" class="primary">预览修改</button></div><div id="file-preview" class="panel" hidden><div class="editor-head"><strong>确认文件修改</strong><button id="back-edit" class="outline">返回编辑</button></div><div class="diff"><div><small>修改前</small><pre id="before-file"></pre></div><div><small>修改后</small><pre id="after-file"></pre></div></div><div class="panel-foot"><label><input id="backup-file" type="checkbox" checked> 写入前备份原文件</label><button id="apply-file" class="primary">确认写入</button></div></div></section>
+    <section id="view-transfers" class="view" hidden>
+      <div class="transfer-head">
+        <div><h2 id="transfer-summary" aria-live="polite">正在读取本地目录…</h2><code id="transfer-path"></code></div>
+        <button id="transfer-refresh" class="outline">刷新</button>
+      </div>
+      <div class="transfer-tabs">
+        <button id="transfer-files" aria-pressed="true">本地文件</button>
+        <button id="transfer-history" aria-pressed="false">传输记录</button>
+      </div>
+      <div id="transfer-filter">
+        <input id="transfer-search" type="search" placeholder="查找文件名或相对路径" aria-label="查找中转文件" maxlength="500">
+        <select id="transfer-sort" aria-label="文件排序">
+          <option value="newest">最新修改</option>
+          <option value="oldest">最早修改</option>
+          <option value="largest">从大到小</option>
+        </select>
+      </div>
+      <form id="transfer-cleanup">
+        <div class="transfer-filters">
+          <label>保留天数<input id="transfer-age" type="number" min="0" max="36500" value="30" placeholder="不限"></label>
+          <label>容量上限 (MiB)<input id="transfer-capacity" type="number" min="0" max="8589934591" placeholder="不限"></label>
+          <button class="primary" type="submit" id="transfer-preview">预览清理</button>
+        </div>
+        <p>先清理过期文件，再从最早的下载开始释放空间。填 0 天可预览全部可清理文件。</p>
+        <div id="transfer-preview-result" hidden>
+          <strong id="transfer-estimate" role="status"></strong>
+          <pre id="transfer-candidates"></pre>
+          <button id="transfer-delete" type="button" disabled>删除预览中的文件</button>
+        </div>
+      </form>
+      <p id="transfer-note"></p>
+      <ul id="transfer-list" aria-label="中转目录"></ul>
+      <p id="transfer-empty" hidden></p>
+      <div class="transfer-pages"><span id="transfer-page"></span><button id="transfer-prev" disabled>上一页</button><button id="transfer-next" disabled>下一页</button></div>
+    </section>
     <section id="view-tasks" class="view" hidden><div class="panel section-head"><h2>后台任务</h2><button id="refresh-tasks" class="outline">刷新任务</button></div><article id="task-list" class="task-row panel"><span class="muted">正在读取任务…</span></article></section>
     <section id="view-forwards" class="view" hidden><div class="panel section-head"><h2>端口转发</h2><button id="refresh-forwards" class="outline">刷新转发</button></div><article id="forward-list" class="task-row panel"><span class="muted">正在读取转发…</span></article></section>
     <div id="notice" class="notice" hidden role="status"></div>

@@ -9,6 +9,7 @@ import { registerAgentTools } from "./agent-tools.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerExecuteCommandTool } from "./execute-command.js";
 import { registerJobTools } from "./jobs.js";
+import { registerTransferManagement } from "./local-transfers.js";
 import { registerUploadTool } from "./upload.js";
 import { registerDownloadTool } from "./download.js";
 import { registerListServersTool } from "./list-servers.js";
@@ -35,8 +36,10 @@ export function registerAllTools(server: McpServer): void {
             catch (error) {
               const e = toToolError(error, 'UNKNOWN_ERROR');
               const failure = {code: e.code, message: e.message, retriable: false};
-              const structuredContent = name === 'ssh_exec'
-                ? {...newExecutionResult(args.steps?.length), connectionName: args.connectionName ?? null, failureStage: 'validation', output: e.message, error: failure}
+              const rejected = (input: {steps?: string[]}) => ({...newExecutionResult(input.steps?.length),
+                connectionName: args.connectionName ?? null, failureStage: 'validation', output: e.message, error: failure});
+              const structuredContent = name === 'ssh_exec' ? rejected(args)
+                : name === 'ssh_exec_batch' ? {results: args.commands.map(rejected), succeeded: 0, failed: args.commands.length, elapsedMs: 0, error: failure}
                 : {connectionName: args.connectionName ?? null, error: failure};
               const result = {isError: true, structuredContent, content: [{type: 'text', text: JSON.stringify(failure)}]};
               return redactValue(manager.activity ? await manager.activity.log.run(name, 'mcp', args, args.connectionName, async () => result) : result);
@@ -44,7 +47,7 @@ export function registerAllTools(server: McpServer): void {
           }
           if (!manager.activity) return redactValue(await handler(...callArgs));
 
-          const global = ['ssh_exec_many', 'ssh_server_list', 'ssh_config_reload', 'ssh_session_list', 'ssh_session_log_cleanup', 'ssh_forward_list'].includes(name);
+          const global = ['ssh_transfer_list', 'ssh_transfer_cleanup', 'ssh_exec_many', 'ssh_server_list', 'ssh_config_reload', 'ssh_session_list', 'ssh_session_log_cleanup', 'ssh_forward_list'].includes(name);
           let connectionName = global || name === 'ssh_file_transfer' ? undefined : args.connectionName || manager.getDefaultConnectionName();
           if (args.sessionName && !['ssh_session_start', 'ssh_session_ensure'].includes(name)) {
             try { connectionName = new DurableSessions(manager).connectionName(args.sessionName); } catch {}
@@ -65,6 +68,7 @@ export function registerAllTools(server: McpServer): void {
   registerUploadTool(server);
   registerTransferTool(server);
   registerDownloadTool(server);
+  registerTransferManagement(server);
   registerListServersTool(server);
   registerFileIoTools(server);
   registerAgentTools(server);

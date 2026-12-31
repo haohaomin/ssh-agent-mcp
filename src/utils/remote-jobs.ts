@@ -21,6 +21,7 @@ import { shellQuote } from "./shell.js";
 
 export const JOB_ROOT = "$HOME/.ssh-mcp-jobs";
 export const JOB_RETENTION_DAYS = 7;
+export const MAX_JOB_WAIT_MS = 30000;
 const JOB_ID_PATTERN = /^job-[a-z0-9]{6,12}-[0-9a-f]{4}$/;
 
 export function generateJobId(): string {
@@ -40,10 +41,12 @@ export function assertValidJobId(jobId: string): void {
 // `-p`; `ps -p` covers hosts without /proc (macOS, BSD).
 const JOB_STATE_FN = [
   'job_is_ours() { if [ -r "/proc/$pid/cmdline" ]; then tr "\\0" " " < "/proc/$pid/cmdline" | grep -q "$ID"; else ps -o args= -p "$pid" 2>/dev/null | grep -q "$ID"; fi; };',
-  'job_state() { J="$1"; ID="$2"; code=""; pid=$(cat "$J/pid" 2>/dev/null);',
-  'if [ -f "$J/exit" ]; then state=exited; code=$(cat "$J/exit");',
+  'job_state() { J="$1"; ID="$2"; code=""; pid=""; IFS= read -r pid 2>/dev/null < "$J/pid" || :;',
+  // The wrapper can publish its exit file and disappear while ps is running.
+  // Check the markers after a failed liveness probe before reporting a lost job.
+  'if [ ! -f "$J/exit" ] && [ ! -f "$J/killed" ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && job_is_ours; then state=running;',
+  'elif [ -f "$J/exit" ]; then state=exited; IFS= read -r code 2>/dev/null < "$J/exit" || :;',
   'elif [ -f "$J/killed" ]; then state=killed;',
-  'elif [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && job_is_ours; then state=running;',
   "else state=lost; fi; }",
 ].join(" ");
 
@@ -90,12 +93,78 @@ export function buildJobStartScript(
   ].join("\n");
 }
 
+export type JobReadOptions = {
+  offset?: number;
+  tailBytes?: number;
+  maxBytes?: number;
+  waitMs?: number;
+  /** Internal monitor hint for the append-only output of a running job. */
+  previousTotalBytes?: number;
+};
+
+export type JobSnapshot = {jobId: string; totalBytes: number};
+export const MAX_JOB_PROBES = 16;
+
+/** Only emit item indexes for live, unchanged jobs. No user output is combined
+ * across jobs; a changed job still uses its own regular, redacted status read. */
+export function buildIdleJobProbe(jobs: JobSnapshot[], token: string): string {
+  if (!jobs.length || jobs.length > MAX_JOB_PROBES || !/^[a-f0-9]{32}$/.test(token)) {
+    throw new Error('Invalid job probe');
+  }
+  const lines = [
+    '(',
+    JOB_STATE_FN,
+    'check_idle() {',
+    '  job_state "$1" "$2"',
+    '  [ "$state" = running ] || return 0',
+    '  size=$(wc -c 2>/dev/null < "$J/out") || return 0',
+    `  if [ "$size" -eq "$3" ]; then printf '${token}:%s\\n' "$4"; fi`,
+    '}',
+  ];
+  for (const [index,job] of jobs.entries()) {
+    if (!Number.isSafeInteger(job.totalBytes) || job.totalBytes < 0) throw new Error('Invalid job byte count');
+    lines.push(`check_idle ${jobDir(job.jobId)} ${job.jobId} ${job.totalBytes} ${index} &`);
+    if ((index+1) % 4 === 0 || index === jobs.length-1) lines.push('wait');
+  }
+  lines.push(`printf '${token}:done\\n'`, ')');
+  return lines.join('\n');
+}
+
+// One SSH request even when the caller waits for several seconds. Only poll
+// while the job is running and, for cursor reads, no new bytes are available.
+function statusProbe(options: JobReadOptions): string[] {
+  const wait = options.waitMs ?? 0;
+  if (!Number.isSafeInteger(wait) || wait < 0 || wait > MAX_JOB_WAIT_MS) throw new Error('Invalid job waitMs');
+  const probe = [
+    '  job_state "$J" "$ID"',
+    '  size=$(wc -c < "$J/out" 2>/dev/null | tr -d " "); size=${size:-0}',
+  ];
+  if (!wait) return probe;
+  const seconds = Math.floor(wait / 1000);
+  return [
+    '  attempt=0',
+    '  while :; do',
+    ...probe,
+    '    [ "$state" = running ] || break',
+    ...(options.offset === undefined ? [] : [`    [ "$size" -eq ${options.offset} ] || break`]),
+    `    [ "$attempt" -lt ${Math.ceil(wait / 1000)} ] || break`,
+    wait % 1000
+      ? `    if [ "$attempt" -lt ${seconds} ]; then sleep 1; else sleep ${(wait % 1000) / 1000} 2>/dev/null || sleep 1; fi`
+      : '    sleep 1',
+    '    attempt=$((attempt+1))',
+    '  done',
+  ];
+}
+
 export function buildJobStatusScript(
   jobId: string,
-  options: { offset?: number; tailBytes: number; maxBytes: number; metadataToken?: string; redactionContextBytes?: number },
+  options: JobReadOptions & { tailBytes: number; maxBytes: number; metadataToken?: string; redactionContextBytes?: number },
 ): string {
   const dir = jobDir(jobId);
   const context = options.redactionContextBytes ?? 0;
+  for (const number of [options.offset, options.previousTotalBytes, options.maxBytes, options.tailBytes, context]) {
+    if (number !== undefined && (!Number.isSafeInteger(number) || number < 0)) throw new Error('Invalid job byte count');
+  }
   const offset =
     options.offset === undefined
       ? "if [ \"$size\" -gt " + options.tailBytes + " ]; then start=$((size-" + options.tailBytes + ")); else start=0; fi"
@@ -108,10 +177,12 @@ export function buildJobStatusScript(
       ' days)";',
     ...(options.metadataToken ? [`echo '${options.metadataToken}|not_found||||||'`] : []),
     "else",
-    '  job_state "$J" "$ID"',
+    ...statusProbe(options),
     '  now=$(date +%s); st=$(cat "$J/started" 2>/dev/null || echo "$now")',
-    '  size=$(wc -c < "$J/out" 2>/dev/null | tr -d " "); size=${size:-0}',
     `  ${offset}`,
+    ...(options.previousTotalBytes === undefined ? [] : [
+      `  if [ "$state" = running ] && [ "$size" -eq ${options.previousTotalBytes} ]; then start=$size; fi`,
+    ]),
     `  len=$((size-start)); if [ "$len" -gt ${options.maxBytes} ]; then len=${options.maxBytes}; fi; end=$((start+len))`,
     ...(options.metadataToken ? [`printf '%s|%s|%s|%s|%s|%s|%s|%s\\n' '${options.metadataToken}' "$state" "$code" "$pid" "$((now-st))" "$start" "$end" "$size"`] : []),
     '  echo "[job] $ID"',
@@ -125,7 +196,7 @@ export function buildJobStatusScript(
     ...(context ? [
       `  readStart=$((start-${context})); if [ "$readStart" -lt 0 ]; then readStart=0; fi`,
       `  readEnd=$((end+${context})); if [ "$readEnd" -gt "$size" ]; then readEnd=$size; fi`,
-      '  readLen=$((readEnd-readStart)); if [ "$readLen" -gt 0 ]; then tail -c +$((readStart+1)) "$J/out" 2>/dev/null | head -c "$readLen" | base64; fi',
+      '  readLen=$((readEnd-readStart)); if [ "$len" -gt 0 ]; then tail -c +$((readStart+1)) "$J/out" 2>/dev/null | head -c "$readLen" | base64; fi',
     ] : ['  if [ "$len" -gt 0 ]; then tail -c +$((start+1)) "$J/out" 2>/dev/null | head -c "$len"; fi']),
     "fi",
     "",

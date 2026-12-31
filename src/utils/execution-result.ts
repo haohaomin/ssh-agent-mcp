@@ -1,7 +1,13 @@
 import { z } from 'zod';
 
+export const outputModes = ['headTail', 'head', 'tail', 'onError'] as const;
+export type OutputMode = typeof outputModes[number];
+
 export const executionResultShape = {
   connectionName: z.string().nullable(),
+  elapsedMs: z.number().int().nonnegative().describe('Total elapsed time for this execution, including setup and output processing.'),
+  outputBytes: z.number().int().nonnegative().describe('UTF-8 bytes of captured, redacted output before the return budget, excluding the status suffix.'),
+  outputSuppressed: z.boolean().describe('True when onError mode omitted the body of a successful command.'),
   failureStage: z.enum(['validation', 'preparation', 'connection', 'channel_open', 'execution']).nullable(),
   transportDiagnostics: z.array(z.object({source:z.literal('openssh'),kind:z.literal('shared_connection_closed'),message:z.string()})),
   output: z.string(),
@@ -23,8 +29,8 @@ export const executionResultShape = {
 };
 export type ExecutionResult = z.infer<z.ZodObject<typeof executionResultShape>>;
 export function newExecutionResult(stepCount = 0): ExecutionResult {
-  return { transportDiagnostics: [], connectionName: null, failureStage: null, output: '', started: false, completed: false, exitCode: null, signal: null,
-    timedOut: false, truncated: false, captureLimitExceeded: false,
+  return { transportDiagnostics: [], connectionName: null, elapsedMs: 0, outputBytes: 0, failureStage: null, output: '', started: false, completed: false, exitCode: null, signal: null,
+    timedOut: false, truncated: false, captureLimitExceeded: false, outputSuppressed: false,
     fullOutputPath: null, outputStorageError: null, error: null,
     steps: Array.from({ length: stepCount }, (_, i) => ({ index: i + 1, status: 'not_started', exitCode: null })),
   };

@@ -2277,7 +2277,7 @@ describe('SSH Connection Manager', () => {
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-mcp-fileio-'));
       const client = new FakeClient({
         onConnect: () => setImmediate(() => client.emit('ready')),
-        onSftp: (callback) => callback(undefined, sftp),
+        onSftp: (callback) => { sftp.channelCount = (sftp.channelCount || 0) + 1; callback(undefined, sftp); },
       });
 
       manager.createClient = () => client;
@@ -2407,6 +2407,7 @@ describe('SSH Connection Manager', () => {
 
       const result = await manager.upload(local, '/srv/tree', 'exec');
 
+      assert.equal(sftp.channelCount, 1, 'reuse the directory SFTP channel');
       assert.match(result, /Directory uploaded: 3 files to \/srv\/tree/);
       assert.match(result, /1 non-regular entries/);
       assert.deepStrictEqual(sftp.mkdirCalls, ['/srv/tree', '/srv/tree/sub', '/srv/tree/sub/deeper']);
@@ -2452,6 +2453,7 @@ describe('SSH Connection Manager', () => {
 
       const result = await manager.download('/srv/tree', local, 'exec');
 
+      assert.equal(sftp.channelCount, 1, 'reuse the directory SFTP channel');
       assert.match(result, /Directory downloaded: 2 files to /);
       assert.strictEqual(fs.readFileSync(path.join(local, 'a.txt'), 'utf8'), 'a');
       assert.strictEqual(fs.readFileSync(path.join(local, 'sub', 'b.txt'), 'utf8'), 'b');

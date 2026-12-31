@@ -1,6 +1,8 @@
 const titles = {
+  ssh_exec_batch: '单机批量执行', ssh_exec_many: '多机聚合执行',
   ssh_exec: '执行命令', web_command: '执行命令', ssh_file_edit: '修改文件', web_file_edit: '修改文件',
   ssh_file_write: '写入文件', web_file_create: '上传文本', ssh_file_read: '读取文件', web_file_read: '读取文件',
+  ssh_transfer_list: '查看中转文件', ssh_transfer_cleanup: '清理中转文件', web_transfer_cleanup: '清理中转文件',
   ssh_upload: '上传文件', ssh_download: '下载文件', ssh_sync: '同步文件', ssh_job_start: '启动后台任务',
   ssh_job_status: '查询任务', ssh_job_list: '查看任务列表', ssh_job_kill: '停止任务', web_job_kill: '停止任务',
   ssh_session_start: '创建终端', ssh_session_ensure: '复用终端', web_sessions_start: '创建终端',
@@ -15,14 +17,14 @@ const titles = {
 };
 const statuses = { running: '进行中', succeeded: '已完成', failed: '失败', interrupted: '跟踪中断' };
 const sources = { mcp: 'AI / MCP', web: '网页操作', monitor: '自动跟踪' };
-const globalOperations = new Set(['ssh_server_list', 'ssh_config_reload', 'web_config_reload', 'ssh_session_list', 'ssh_session_log_cleanup', 'web_session_log_cleanup', 'ssh_forward_list']);
-const changes = new Set(['ssh_file_edit','web_file_edit','ssh_file_write','web_file_create','ssh_upload','ssh_sync']);
+const globalOperations = new Set(['ssh_transfer_list', 'ssh_transfer_cleanup', 'web_transfer_cleanup', 'ssh_server_list', 'ssh_config_reload', 'web_config_reload', 'ssh_session_list', 'ssh_session_log_cleanup', 'web_session_log_cleanup', 'ssh_forward_list']);
+const changes = new Set(['ssh_transfer_cleanup','web_transfer_cleanup','ssh_file_edit','web_file_edit','ssh_file_write','web_file_create','ssh_upload','ssh_sync']);
 const $ = selector => document.querySelector(selector);
 const parse = text => { try { return JSON.parse(text); } catch { return undefined; } };
 const element = (tag, className, text) => { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; };
 export function serverResult(record) {
   if (record.operation !== 'ssh_server_list') return undefined;
-  const raw = record.result?.split('Raw JSON:\n')[1];
+  const raw = record.result?.split('Raw JSON:\n')[1]?.split('\n')[0];
   const result = parse(raw || record.result || '');
   return Array.isArray(result) ? result.filter(item => item && typeof item.name === 'string') : undefined;
 }
@@ -33,6 +35,7 @@ export function activityInfo(record) {
   const scope = record.operation === 'web_session_log_cleanup' ? '本机日志' : globalOperations.has(record.operation) ? '所有服务器' : record.connectionName || '全局';
   const duration = Math.max(0, new Date(record.finishedAt || record.updatedAt) - new Date(record.startedAt));
   let summary = input.command || input.remotePath || input.localPath || input.input || input.sessionName || input.jobId;
+  if (record.operation === 'ssh_exec_batch' && Array.isArray(input.commands)) summary = `${input.commands.length} 条命令 · 并发上限 ${input.concurrency ?? 4}`;
   if (!summary && servers) summary = `${servers.length} 台服务器 · ${servers.filter(s => s.connected).length} 台已连接`;
   if (!summary) summary = record.status === 'running' ? '正在执行，等待输出…' : record.status === 'failed' ? '执行未完成，查看失败原因' : `${title} · ${statuses[record.status] || record.status}`;
   return { title, input, servers, scope, summary: String(summary), duration: duration < 1000 ? `${duration} ms` : `${(duration / 1000).toFixed(1)} 秒`, changed: changes.has(record.operation) && input.dryRun !== true };

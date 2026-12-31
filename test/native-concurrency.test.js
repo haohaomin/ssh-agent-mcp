@@ -51,3 +51,27 @@ test('a successful explicitly named connection becomes the optional-call default
   manager.setConfig({ first: { ...config, name: 'first' }, second: { ...config, name: 'second' } });
   assert.equal(manager.getDefaultConnectionName(), 'second');
 });
+
+test('native queue timeout drops only the waiting command and never launches it later', {timeout:15000}, async t => {
+  const fixture = await localSshd(t);
+  const manager = SSHConnectionManager.getInstance();
+  const config = {...importOpenSsh(fixture.clientConfig).configs.fixture, pty:false, maxConcurrentChannels:1};
+  manager.setConfig({fixture:config});
+  manager.scheduleStatusCollection = () => {};
+  t.after(() => manager.disconnect());
+  await manager.connect('fixture');
+  const original = manager.getClient('fixture');
+  const marker = path.join(fixture.root, 'expired');
+  const [busy, expired, next] = await Promise.all([
+    manager.executeCommandDetailed('sleep 0.35; printf busy', undefined, 'fixture'),
+    manager.executeCommandDetailed(`touch '${marker}'`, undefined, 'fixture', {timeout:100}),
+    manager.executeCommandDetailed('printf next', undefined, 'fixture'),
+  ]);
+  assert.equal(expired.failureStage, 'channel_open');
+  assert.equal(expired.started, false);
+  assert.equal(expired.timedOut, true);
+  assert.equal(busy.output, 'busy');
+  assert.equal(next.output, 'next');
+  assert.equal(manager.getClient('fixture'), original);
+  assert.ok(!fs.existsSync(marker));
+});

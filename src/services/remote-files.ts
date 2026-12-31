@@ -6,7 +6,7 @@ import picomatch from 'picomatch';
 import { SearchMatcher, type SearchOptions } from '../utils/search-matcher.js';
 import { pipeline } from 'node:stream/promises';
 import { createReadStream, createWriteStream } from 'node:fs';
-import type { SFTPWrapper, Stats } from 'ssh2';
+import type { SFTPWrapper, Stats, FileEntryWithStats } from 'ssh2';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { randomUUID, createHash } from 'node:crypto';
@@ -241,62 +241,100 @@ export class RemoteFiles {
       return { results, truncated, skipped: skipped.slice(0, 100), visited };
     }); } finally { engine.close(); }
   }
-  async sync(localRoot: string, remoteRoot: string, direction: 'upload' | 'download', dryRun = true, name?: string, exclude: string[] = [], options: SyncOptions & { engine?: 'sftp'|'rsync' } = {}) {
+  async sync(localRoot: string, remoteRoot: string, direction: 'upload' | 'download', dryRun = true, name?: string, exclude: string[] = [], options: SyncOptions & { engine?: 'sftp'|'rsync'; maxActions?: number } = {}) {
     assertUnrestricted(this.manager.getConfig(name), 'File sync');
     if (options.engine === 'rsync' || options.deleteExtra) return rsyncTransfer(this.manager,localRoot,remoteRoot,direction,dryRun,name,exclude,options);
     const local = this.manager.validateLocalPath(localRoot, name, direction === 'upload' ? 'read' : 'write');
     return this.manager.withSftp(name, async sftp => {
       // Both roots must already exist, preventing accidental creation at the wrong location.
       const remote = await this.checked(sftp, remoteRoot, name);
-      if (!(await fs.stat(local)).isDirectory() || !(await stat(sftp, remote)).isDirectory()) throw new Error('Both sync roots must be directories');
+      const upload = direction === 'upload';
+      const [localInfo, remoteInfo] = await Promise.all([fs.lstat(local), stat(sftp, remote)]);
+      if (!localInfo.isDirectory() || !remoteInfo.isDirectory()) throw new Error('Both sync roots must be directories');
       const actions: { relative: string; kind: 'directory' | 'file'; bytes?: number }[] = [];
-      let visited = 0;
+      const summary = { files: 0, directories: 0, bytes: 0, unchangedFiles: 0, excludedEntries: 0 };
       const excluded = exclude.map(globRegex);
-      const walk = async (relative: string, depth: number): Promise<void> => {
-        if (relative && excluded.some(pattern => pattern.test(relative.split(path.sep).join('/')) || pattern.test(path.basename(relative)))) return;
-        if (depth > 32 || ++visited > 10000) throw new Error('Sync traversal limit exceeded');
-        const lp = path.join(local, relative); const rp = path.posix.join(remote, relative.split(path.sep).join('/'));
-        this.manager.validateLocalPath(lp, name, direction === 'upload' ? 'read' : 'write');
-        if (direction === 'upload') {
-          const source = await fs.lstat(lp);
-          if (source.isSymbolicLink()) throw new Error(`Sync does not follow symlinks: ${relative}`);
-          let dest: Stats | undefined;
-          try { dest = await stat(sftp, rp); } catch (e) { if ((e as {code?: number}).code !== 2) throw e; }
-          if (dest?.isSymbolicLink()) throw new Error(`Destination symlink: ${relative}`);
-          if (source.isDirectory()) {
-            if (dest && !dest.isDirectory()) throw new Error(`Type conflict: ${relative}`);
-            if (!dest) actions.push({ relative, kind: 'directory' });
-            for (const entry of (await fs.readdir(lp)).sort()) await walk(path.join(relative, entry), depth + 1);
-          } else if (source.isFile()) {
-            if (dest && !dest.isFile()) throw new Error(`Type conflict: ${relative}`);
-            if (!dest || dest.size !== source.size || Math.floor(source.mtimeMs / 1000) !== dest.mtime) actions.push({ relative, kind: 'file', bytes: source.size });
-          } else throw new Error(`Unsupported file type: ${relative}`);
+      let visited = 1;
+      type Child = { filename: string; attrs?: Stats };
+      const inspect = async (entry: Child, parent: string, destExists: boolean) => {
+        const relative = path.join(parent, entry.filename);
+        const lp = path.join(local, relative), rp = path.posix.join(remote, relative.split(path.sep).join('/'));
+        // Validate children of a planned local directory when the parent actually exists.
+        if (upload || destExists) this.manager.validateLocalPath(lp, name, upload ? 'read' : 'write');
+        const localStat = upload ? await fs.lstat(lp) : destExists ? await fs.lstat(lp).catch(e => {
+          if (e.code !== 'ENOENT') throw e;
+          return undefined;
+        }) : undefined;
+        if (localStat?.isSymbolicLink()) throw new Error(`Sync does not follow symlinks: ${relative}`);
+        let remoteStat: Stats | undefined;
+        if (upload) {
+          // No remote probes below a directory which is itself yet to be created.
+          if (destExists) {
+            try { remoteStat = await stat(sftp, rp); }
+            catch (e) { if ((e as {code?: number}).code !== 2) throw e; }
+          }
         } else {
-          const source = await stat(sftp, rp);
-          if (source.isSymbolicLink()) throw new Error(`Sync does not follow symlinks: ${relative}`);
-          let dest;
-          try { dest = await fs.lstat(lp); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
-          if (dest?.isSymbolicLink()) throw new Error(`Destination symlink: ${relative}`);
-          if (source.isDirectory()) {
-            if (dest && !dest.isDirectory()) throw new Error(`Type conflict: ${relative}`);
-            if (!dest) actions.push({ relative, kind: 'directory' });
-            const entries = await new Promise<any[]>((resolve, reject) => sftp.readdir(rp, (e, list) => e ? reject(e) : resolve(list)));
-            for (const entry of entries) {
-              if (entry.filename === '.' || entry.filename === '..' || /[\/\\\0]/.test(entry.filename)) continue;
-              await walk(path.join(relative, entry.filename), depth + 1);
-            }
-          } else if (source.isFile()) {
-            if (dest && !dest.isFile()) throw new Error(`Type conflict: ${relative}`);
-            if (!dest || dest.size !== source.size || Math.floor(dest.mtimeMs / 1000) !== source.mtime) actions.push({ relative, kind: 'file', bytes: source.size });
-          } else throw new Error(`Unsupported file type: ${relative}`);
+          // READDIR includes attributes on most servers. Fall back to LSTAT
+          // for incomplete entries, directories and other file types.
+          const attrs = entry.attrs;
+          remoteStat = attrs?.isFile?.() && Number.isSafeInteger(attrs.size) && Number.isFinite(attrs.mtime)
+            ? attrs : await stat(sftp, rp);
+        }
+        if (remoteStat?.isSymbolicLink()) throw new Error(`Sync does not follow symlinks: ${relative}`);
+        return { relative, localStat, remoteStat };
+      };
+      const walk = async (parent: string, depth: number, destExists: boolean): Promise<void> => {
+        const rp = path.posix.join(remote, parent.split(path.sep).join('/'));
+        const children: Child[] = upload
+          ? (await fs.readdir(path.join(local, parent))).sort().map(filename => ({filename}))
+          : await new Promise<FileEntryWithStats[]>((resolve, reject) => sftp.readdir(rp, (e, list) => e ? reject(e) : resolve(list)));
+        const entries = children.filter(({filename}) => {
+          if (!upload && (!filename || filename === '.' || filename === '..' || /[\/\\\0]/.test(filename))) return false;
+          const relative = path.posix.join(parent.split(path.sep).join('/'), filename);
+          if (excluded.some(pattern => pattern.test(relative) || pattern.test(filename))) {
+            summary.excludedEntries++;
+            return false;
+          }
+          if (depth > 32 || ++visited > 10000) throw new Error('Sync traversal limit exceeded');
+          return true;
+        });
+        // Keep metadata requests in flight, then consume results in order so
+        // preview order and parent-before-child writes stay deterministic.
+        const batch = 12;
+        for (let start = 0; start < entries.length; start += batch) {
+          const results = await Promise.allSettled(entries.slice(start, start + batch).map(entry => inspect(entry, parent, destExists)));
+          for (const result of results) {
+            if (result.status === 'rejected') throw result.reason;
+            const {relative, localStat, remoteStat} = result.value;
+            const source = upload ? localStat! : remoteStat!;
+            const dest = upload ? remoteStat : localStat;
+            if (source.isDirectory()) {
+              if (dest && !dest.isDirectory()) throw new Error(`Type conflict: ${relative}`);
+              if (!dest) { actions.push({relative, kind:'directory'}); summary.directories++; }
+              await walk(relative, depth + 1, !!dest);
+            } else if (source.isFile()) {
+              if (dest && !dest.isFile()) throw new Error(`Type conflict: ${relative}`);
+              if (localStat && remoteStat && localStat.size === remoteStat.size &&
+                  Math.floor(localStat.mtimeMs / 1000) === remoteStat.mtime) {
+                summary.unchangedFiles++;
+              } else {
+                actions.push({relative, kind:'file', bytes:source.size});
+                summary.files++;
+                summary.bytes += source.size;
+              }
+            } else throw new Error(`Unsupported file type: ${relative}`);
+          }
         }
       };
-      await walk('', 0);
+      await walk('', 1, true);
       if (!dryRun) for (const action of actions) {
         const lp = path.join(local, action.relative), rp = path.posix.join(remote, action.relative.split(path.sep).join('/'));
         if (action.kind === 'directory') {
           if (direction === 'upload') await new Promise<void>((resolve, reject) => sftp.mkdir(rp, e => e ? reject(e) : resolve()));
-          else await fs.mkdir(lp, { recursive: true });
+          else {
+            this.manager.validateLocalPath(lp, name, 'write');
+            await fs.mkdir(lp);
+          }
         } else if (direction === 'upload') {
           this.manager.validateLocalPath(lp, name, 'read');
           await this.checked(sftp, rp, name, true);
@@ -306,11 +344,15 @@ export class RemoteFiles {
         } else {
           this.manager.validateLocalPath(lp, name, 'write');
           await this.checked(sftp, rp, name);
+          const info = await stat(sftp, rp);
+          if (!info.isFile()) throw new Error(`Source changed type: ${action.relative}`);
           await pipeline(sftp.createReadStream(rp), createWriteStream(lp));
-          const info = await stat(sftp, rp); await fs.utimes(lp, info.atime, info.mtime);
+          await fs.utimes(lp, info.atime, info.mtime);
         }
       }
-      return { direction, dryRun, actions, deletesFiles: false, comparison: 'size and modification time' };
+      const shown = dryRun && options.maxActions !== undefined ? actions.slice(0, options.maxActions) : actions;
+      return { direction, dryRun, actions: shown, summary, actionsTruncated: shown.length < actions.length,
+        deletesFiles: false, comparison: 'size and modification time' };
     });
   }
 }

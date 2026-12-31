@@ -72,11 +72,15 @@ node build/index.js --config-file servers.json
 
 也可将 `--config-file` 与 `--import-ssh-config` 一起使用，同名 JSON 连接覆盖导入结果。建议显式配置提供 `knownHostsFile`；不配置时，显式 ssh2 连接沿用原 TypeScript 项目未强制校验主机密钥的行为。
 
+本地可用范围始终包含 MCP 进程的工作目录，`allowedLocalPaths` 追加允许目录。用 `--import-ssh-config` 启动时，可以通过 `--allowed-local-paths /path/to/project,/path/to/export` 追加目录。`ssh_server_list` 会返回各连接可用的路径。自动下载位置固定为工作目录下的 `transfers/`，只在首次下载时创建。修改工作目录会改变中转文件和历史记录的范围。
+
 `allowedLocalPaths` 与 `allowedRemotePaths` 控制文件访问范围。配置远端限制时，SFTP 文件读写和传输会检查符号链接解析后的实际路径；新目标校验其父目录，无法安全解析的悬空链接会被拒绝。命令规则使用 `commandWhitelist` / `commandBlacklist`。任意交互 shell 与 rsync 不能在配置了命令过滤的连接上使用；文件操作可使用 SFTP。SSH 账户本身的系统权限仍由远端控制。
 
 `sftpTimeoutMs` 是 SFTP 建立和传输的最小超时，默认 300 秒。对能取得文件大小的上传、下载，服务会按大小自动把传输超时延长，避免低带宽主机上的大文件在固定时间点失败；工具调用还可以用 `timeoutMs` 提高这个下限。传输超时会关闭当前 SFTP 通道并保留 SSH 连接，因此同一连接上的持久会话和端口转发不会被无关的文件传输拖掉。
 
 `ssh_exec` 在配置任意命令过滤规则时禁止非空 `env`、非空 `envFromRemoteFiles` 和 `sudo: true`，避免环境变量或提权改变允许命令的执行含义；白名单连接还禁止 `script` / `steps`。`envFromRemoteFiles` 只支持绝对 POSIX 路径，配置远端路径范围时用 SFTP 元数据检查实际路径，文件值仍仅在远端读取。脚本、步骤和远端文件注入需要 `transportMode: "exec"`。
+
+`ssh_exec_batch` 需要 `transportMode: "exec"`。每项都执行与 `ssh_exec` 一样的权限校验。`maxConcurrentChannels` 可配置为 1 到 32，默认 8。单批并发还受请求参数 `concurrency` 限制。OpenSSH 后端在连接层也会按 `maxConcurrentChannels` 排队。等待本地通道名额超时的请求会从队列中移除，已启动的命令仍可继续。
 
 ## 认证与环境变量
 
@@ -130,7 +134,7 @@ node build/index.js --help
 
 `executable` 和可选 `cwd` 必须为绝对 POSIX 路径；`args` 为固定字面量数组，没有模板展开和调用方参数。`cwd` 默认 `/`。策略及动作的未知字段、非法模式、NUL 等配置错误会拒绝加载；重载失败保留原配置。不可与 shell 传输、`commandTemplate` 或正则命令过滤混用。空动作表表示禁止所有执行。
 
-该连接仅允许 `ssh_exec(action=...)` 执行管理员指定的程序。任意命令、脚本、steps、后台任务、SFTP 文件读写/传输、SFTP/rsync 同步、交互及持久终端、正反向端口转发均被服务层拒绝，因此 MCP 和网页入口适用相同限制。自动系统状态采集也停用；连接列表返回可调用动作的名称和说明，不公开动作源码。SSH 握手诊断和断开连接仍可用，诊断中的 SFTP 检查会报告策略拒绝。
+该连接只允许管理员定义的 `action`。可以使用 `ssh_exec`、`ssh_exec_batch` 或 `ssh_exec_many` 调用。任意命令、脚本、steps、后台任务、SFTP 文件读写/传输、SFTP/rsync 同步、交互及持久终端、正反向端口转发均被服务层拒绝，因此 MCP 和网页入口适用相同限制。自动系统状态采集也停用；连接列表返回可调用动作的名称和说明，不公开动作源码。SSH 握手诊断和断开连接仍可用，诊断中的 SFTP 检查会报告策略拒绝。
 
 这是 **此 MCP 实例对该连接开放能力的限制**，不是操作系统沙箱，也不撤销 SSH 凭据本身的能力。专用低权限账户、远端文件权限、必要时服务端强制命令/隔离环境才是系统权限边界。不要把通用 shell、解释器、可执行子命令的工具，或调用方可修改的脚本/配置列为安全动作；固定参数仍可能触发程序自身的危险功能。动作输出仅在配置了下述已知敏感值规则时按规则脱敏，未知值不会自动隐藏。使用同一账户的其他无限制连接、其他 MCP 实例或直接 SSH 不受该策略约束。
 

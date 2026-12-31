@@ -132,3 +132,55 @@ test('inPlace failure preserves a private backup, reports partial write and neve
   assert.equal(fs.statSync(p).ino,inode);assert.equal(fs.readFileSync(p,'utf8'),'xriginal content');
   const backup=fs.readdirSync(root).find(n=>n.includes('.ssh-agent-backup-'));assert.ok(backup);assert.equal(fs.readFileSync(path.join(root,backup),'utf8'),original);
 });
+
+test('SFTP preview reuses complete listing attributes and falls back when metadata is missing', async t => {
+  const {root,sftp}=setup(t), local=path.join(root,'source'), remote=path.join(root,'dest');
+  fs.mkdirSync(local); fs.mkdirSync(remote);
+  const calls=[];
+  const entries=['a','b','c','ignored'].map(filename=>{
+    const file=path.join(remote,filename);
+    fs.writeFileSync(file,'content');
+    const attrs=fs.lstatSync(file);
+    Object.defineProperty(attrs,'mtime',{value:1700000000});
+    return {filename,attrs:filename==='b'?undefined:attrs};
+  });
+  fs.writeFileSync(path.join(local,'a'),'content');
+  fs.utimesSync(path.join(local,'a'),1700000000,1700000000);
+  sftp.readdir=(_p,cb)=>cb(null,entries);
+  sftp.lstat=(file,cb)=>{calls.push(file);fs.lstat(file,cb);};
+  const files=new RemoteFiles({getConfig:()=>({}),withSftp:(_n,fn)=>fn(sftp),validateLocalPath:p=>p,validateRemotePath:p=>p});
+  const preview=await files.sync(local,remote,'download',true,undefined,['ignored'],{maxActions:1});
+  assert.deepEqual(calls,[remote,path.join(remote,'b')]);
+  assert.equal(preview.actionsTruncated,true);
+  assert.deepEqual(preview.actions,[{relative:'b',kind:'file',bytes:7}]);
+  assert.deepEqual(preview.summary,{files:2,bytes:14,directories:0,excludedEntries:1,unchangedFiles:1});
+  assert.deepEqual(fs.readdirSync(local),['a']);
+});
+
+test('SFTP upload limits metadata concurrency, keeps stable order and skips children of new directories', async t => {
+  const {root,sftp}=setup(t), local=path.join(root,'source'), remote=path.join(root,'dest');
+  fs.mkdirSync(local); fs.mkdirSync(remote);
+  fs.mkdirSync(path.join(local,'new'));
+  fs.writeFileSync(path.join(local,'new','payload'),'ok');
+  for (let i=0;i<25;i++) fs.writeFileSync(path.join(local,String(i).padStart(2,'0')),'x');
+  const calls=[];
+  let active=0, peak=0;
+  sftp.lstat=(file,cb)=>{
+    calls.push(file);
+    peak=Math.max(peak,++active);
+    setTimeout(()=>{
+      active--;
+      if(file===remote) cb(null,fs.lstatSync(file));
+      else cb(Object.assign(new Error('not found'),{code:2}));
+    },file.endsWith('0')?5:1);
+  };
+  const files=new RemoteFiles({getConfig:()=>({}),withSftp:(_n,fn)=>fn(sftp),validateLocalPath:p=>p,validateRemotePath:p=>p});
+  const preview=await files.sync(local,remote,'upload',true);
+  assert(peak>1 && peak<=12);
+  assert(!calls.includes(path.join(remote,'new','payload')));
+  assert.deepEqual(preview.actions.map(a=>a.relative),[...fs.readdirSync(local).sort(),'new/payload']);
+  assert.equal(preview.summary.bytes,27);
+  assert.equal(preview.summary.directories,1);
+  assert.equal(preview.actionsTruncated,false);
+  assert.deepEqual(fs.readdirSync(remote),[]);
+});

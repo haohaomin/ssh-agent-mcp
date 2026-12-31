@@ -87,11 +87,21 @@ export class OpenSshClient extends EventEmitter {
   }
   private run(args:string[]){
     const child=spawn(process.env.SSH_MCP_SSH_BIN||'ssh',args,{stdio:'pipe',env:this.environment()});this.children.add(child);child.once('close',()=>this.children.delete(child));return child;}
-  private acquireExecSlot(run:()=>void){
+  private acquireExecSlot(run:()=>void, queueSignal?: AbortSignal){
     if(this.ended){run();return;}
     const limit=Math.max(1,Math.min(32,Math.floor(this.config.maxConcurrentChannels ?? 8)));
     if(this.execActive<limit){this.execActive++;run();return;}
-    this.execQueue.push(()=>{if(this.ended){run();return;}this.execActive++;run();});
+    const cancel = () => {
+      const index = this.execQueue.indexOf(start);
+      if (index >= 0) this.execQueue.splice(index, 1);
+    };
+    const start = () => {
+      queueSignal?.removeEventListener('abort', cancel);
+      if (!this.ended) this.execActive++;
+      run();
+    };
+    this.execQueue.push(start);
+    queueSignal?.addEventListener('abort', cancel, {once:true});
   }
   private releaseExecSlot(){
     if(this.execActive>0)this.execActive--;
@@ -119,7 +129,7 @@ export class OpenSshClient extends EventEmitter {
         const child=this.run([...this.args([options?.pty?'-tt':'-T','-o','RemoteCommand=none']),command]);
         const channel=new ProcessChannel(child, true);channel.once('close',release);channel.once('error',release);callback(undefined,channel);
       }catch(error){release();callback(error);}
-    });
+    }, options?.queueSignal);
   }
   shell(options:any,callback:any){
     try{

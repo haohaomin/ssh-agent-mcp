@@ -1,3 +1,4 @@
+import { transferRoot } from '../services/transfer-store.js';
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SSHConnectionManager } from "../services/ssh-connection-manager.js";
 
@@ -47,7 +48,7 @@ export function registerListServersTool(server: McpServer): void {
   server.registerTool(
     "ssh_server_list",
     {
-      description: "List all available SSH server configurations",
+      description: "List all SSH servers, execution policies, local transfer directory and allowed local paths",
     },
     async () => {
       const sshManager = SSHConnectionManager.getInstance();
@@ -57,12 +58,17 @@ export function registerListServersTool(server: McpServer): void {
         return {connectionName: server.name, mode: policy?.mode || 'unrestricted',
           actions: Object.entries(policy?.actions || {}).map(([name, value]) => ({name, description: value.description || ''}))};
       });
+      const localTransfers = {
+        directory: transferRoot(),
+        allowedLocalPaths: Object.fromEntries(servers.map(s => [s.name,
+          sshManager.getConfig(s.name).executionPolicy ? [] : sshManager.getAllowedLocalRoots(s.name)])),
+      };
       return {
-        structuredContent: {servers, executionPolicies},
+        structuredContent: {servers, executionPolicies, localTransfers},
         content: [
           {
             type: "text",
-            text: formatServerList(servers) + '\nExecution policies: ' + JSON.stringify(executionPolicies),
+            text: formatServerList(servers) + '\nExecution policies: ' + JSON.stringify(executionPolicies) + '\nLocal transfers: ' + JSON.stringify(localTransfers),
           },
         ],
       };

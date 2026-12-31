@@ -2,7 +2,7 @@
 
 **让 AI 复用你的 SSH 配置，完成远程开发与运维。**
 
-一个 TypeScript MCP 服务，提供 **33 个工具**：命令与多机聚合执行、文件传输与编辑、搜索、目录同步、持久终端、后台任务、双向端口转发、连接诊断、配置热加载和日志清理。常规连接使用 ssh2；OpenSSH 特有配置自动交给本机 `ssh`，使用同一套工具和参数。
+一个 TypeScript MCP 服务，提供 **36 个工具**：命令、单机批量与多机聚合执行、文件传输与编辑、搜索、目录同步、持久终端、后台任务、双向端口转发、连接诊断、配置热加载和日志清理。常规连接使用 ssh2；OpenSSH 特有配置自动交给本机 `ssh`，使用同一套工具和参数。
 
 [文档网站](https://haohaomin.github.io/ssh-agent-mcp/) · [工具参考](docs/TOOLS.md) · [配置说明](docs/CONFIGURATION.md) · [使用示例](docs/USAGE.md) · [测试报告](docs/TEST_REPORT.md)
 
@@ -11,6 +11,7 @@
 | 场景 | 能力 |
 |---|---|
 | 复用本机连接 | 导入 `~/.ssh/config`，支持别名、Include、跳板机；兼容证书、ProxyCommand 和 Match |
+| 加速命令执行 | 同一台主机并行执行独立命令，多台主机执行同一条命令，按输入顺序汇总结果 |
 | 操作远程文件 | 上传/下载文件与目录，按行/字节读取，创建/覆盖/追加，精确编辑与目录浏览 |
 | 审核文件修改 | 编辑差异预览、内容哈希校验、可选私有备份 |
 | 定位代码和日志 | 正则、上下文、计数、文件列表、glob 和排除规则 |
@@ -90,7 +91,7 @@ npm run ui
 
 客户端加载工具后，可以这样提问：
 
-> 列出已配置的服务器，在 dev 上查看磁盘使用情况。
+> 在 dev 上并行查看主机名、磁盘占用和运行时间，分别列出结果和耗时。
 >
 > 先预览把本地项目同步到 dev 的 /home/user/app 会改哪些文件。
 >
@@ -116,12 +117,12 @@ node build/index.js --config-file servers.json
 
 **后端按配置选择，与调用哪一种工具无关。** `HostName`、`User`、`Port`、单个密钥、`ProxyJump` 等可映射到 ssh2；证书、`Match`、`ProxyCommand` 和其他未映射选项转交 OpenSSH。保守切换可能由普通选项触发，不一定是复杂配置。完整规则见 [配置说明](docs/CONFIGURATION.md)。
 
-## 统一的 33 个工具
+## 统一的 36 个工具
 
 | 类别 | 工具 |
 |---|---|
-| 连接与命令 | `ssh_server_list`、`ssh_server_disconnect`、`ssh_server_diagnose`、`ssh_config_reload`、`ssh_exec`、`ssh_exec_many` |
-| 传输 | `ssh_upload`、`ssh_download`、`ssh_file_transfer` |
+| 连接与命令 | `ssh_server_list`、`ssh_server_disconnect`、`ssh_server_diagnose`、`ssh_config_reload`、`ssh_exec`、`ssh_exec_batch`、`ssh_exec_many` |
+| 传输 | `ssh_upload`、`ssh_download`、`ssh_file_transfer`、`ssh_transfer_list`、`ssh_transfer_cleanup` |
 | 文件操作 | `ssh_file_read`、`ssh_file_write`、`ssh_file_edit`、`ssh_directory_list` |
 | 搜索 | `ssh_file_grep`、`ssh_file_glob` |
 | 同步 | `ssh_sync` |
@@ -131,6 +132,12 @@ node build/index.js --config-file servers.json
 | 端口转发 | `ssh_forward_start`、`ssh_forward_reverse`、`ssh_forward_list`、`ssh_forward_stop` |
 
 连接统一用 `connectionName`，仅单连接可省略，多连接必须明确选择；`ssh_exec` 支持单条 `command`、通过 stdin 发送的多行 `script`（bash/sh/python3），或共享目录与变量的 `steps`。可选 `sudo`、`failFast`、`envFromRemoteFiles`，默认返回最多 64 KiB 正文并保留退出状态，超限输出尝试完整落盘。`ssh_exec` 与 `ssh_job_start` 可选 `resourceKey` 使用远端协作锁；`ssh_file_transfer` 支持校验前缀后的断点续传，完整 exec 日志自动按保留策略清理。返回同时包含结构化 `exitCode`、`steps`、`fullOutputPath` 等字段；管理员可启用 `actions-only` 固定动作策略。具体语义和受限连接规则见 [执行工作流](docs/USAGE.md#执行命令)。
+
+同一台机器上的多条独立命令用 [`ssh_exec_batch`](docs/USAGE.md#单机批量执行)，默认并发 4 条。简单命令可以直接传 `commands: ["hostname", "uptime", "df -h /"]`。批量检查用 `outputMode: "onError"` 仅返回失败项的正文。多台机器运行同一个命令用 `ssh_exec_many`。两者都按输入顺序返回每项的退出状态、`elapsedMs` 和 `outputBytes`。查看长日志可设 `outputMode: "tail"`。后台任务用 `ssh_job_status` 配合 `waitMs` 和 `offsetBytes` 等待新输出。
+
+**本地中转目录**  `ssh_download` 省略 `localPath` 时自动保存到 MCP 工作目录的 `transfers/`，重名会加序号。指定已有文件时需要显式设置 `overwrite: true`。可在工作台的「中转文件」查看来源、传输记录和清理预览。单文件支持可选的 SHA-256 回读校验和断点续传。详见[本地传输与清理](docs/USAGE.md#本地传输与清理)。
+
+目录上传和下载默认并发 4 个文件，支持 `exclude` 排除规则。用 `ssh_transfer_list` 的 `fileQuery` 和 `sortBy` 查找大文件。SFTP 同步预览加 `maxActions: 0` 可仅查看变更数量和字节总数。性能复测运行 `npm run bench:transfers`。
 
 已有本地文件直接使用 `ssh_upload(localPath, remotePath)`，无需把文件内容放进对话。终端输出按 `offsetChars` 读取，文件和落盘日志使用 `offsetBytes`。旧项目的工具名称与参数不保证直接兼容。
 
@@ -204,6 +211,8 @@ npm run service:stop    # 停止此状态目录中所有共享服务
 
 ```bash
 npm test                 # 构建 + 全部测试
+npm run bench:commands   # 回环 SSH 命令基准测试
+npm run bench:command-load  # 批量日志与空闲任务查询
 npm run docs:tools       # 更新工具参数参考
 npm run docs:build       # 构建静态文档网站
 npm run docs:check       # 检查网站本地链接与锚点
@@ -211,7 +220,7 @@ npm run docs:serve       # 在本机预览网站
 npm pack --dry-run      # 检查分发包
 ```
 
-截至 **2026-10-30**，完整功能回归 **486 项通过**。两种后端分别经真实 MCP 客户端实测全部 33 个工具；另有证书、加密密钥、主机公钥拒绝、终端恢复与 tmux 窗口测试。这是测试快照，完整范围见 [测试报告](docs/TEST_REPORT.md)。
+**0.5.0** 完整功能回归 **534 项通过**。两种后端分别经真实 MCP 客户端实测全部 36 个工具；另有证书、加密密钥、主机公钥拒绝、终端恢复与 tmux 窗口测试。这是测试快照，完整范围见 [测试报告](docs/TEST_REPORT.md)。
 
 真实网络测试需要本机 `sshd`、`ssh-keygen`、`ssh`、`rsync` 和 `tmux`，使用临时密钥与 loopback SSH 服务。测试方法见 [测试文档](test/README.md)。文档网站的 GitHub Pages 构建与发布见 [网站维护](docs/PAGES.md)。
 

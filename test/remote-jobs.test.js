@@ -104,6 +104,23 @@ describe('remote jobs', () => {
       assert.match(idle, new RegExp(`bytes ${next}-${next} of ${next}`));
     });
 
+    it('状态等待在新输出或结束时返回，空闲轮询不重传旧内容', () => {
+      const id = generateJobId();
+      run(buildJobStartScript(id, 'printf old; sleep 0.6; printf new; sleep 1.4; exit 4'));
+      const idle = status(id, {offset:3,waitMs:70});
+      assert.match(idle, /\[state\] running/);
+      assert.match(idle, /bytes 3-3 of 3/);
+      const unchanged = status(id, {previousTotalBytes:3});
+      assert.equal(unchanged.split('---\n')[1], '');
+      const fresh = status(id, {offset:3,waitMs:4000});
+      assert.match(fresh, /\[state\] running/);
+      assert.equal(fresh.split('---\n')[1], 'new');
+      const done = status(id, {waitMs:4000,previousTotalBytes:6});
+      assert.match(done, /\[exit code\] 4/);
+      assert.equal(done.split('---\n')[1], 'oldnew');
+      for (const waitMs of [-1,0.1,'0',30001]) assert.throws(()=>status(id,{waitMs}),/Invalid job waitMs/);
+    });
+
     it('命令里的引号、$ 和反引号原样执行，不被 wrapper 二次解释', async () => {
       const id = generateJobId();
       run(buildJobStartScript(id, `printf '%s\\n' "it's $HOME" \`echo tick\``));

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { SSHConnectionManager } from "../services/ssh-connection-manager.js";
 import { Logger } from "../utils/logger.js";
 import { ToolError, toToolError } from "../utils/tool-error.js";
-import { executionResultShape, newExecutionResult } from '../utils/execution-result.js';
+import { executionResultShape, newExecutionResult, outputModes } from '../utils/execution-result.js';
 
 /**
  * Register execute command tool
@@ -16,8 +16,8 @@ export function registerExecuteCommandTool(server: McpServer): void {
     {
       description:
         "Execute a command, a multiline script via stdin, or ordered steps on a connected server. " +
-        "Supports noninteractive sudo, remote-file environment injection and bounded head/tail output. Use ssh_upload for existing local files. " +
-        "Returns structuredContent with exitCode, signal, timedOut, steps and output log metadata, plus legacy text. " +
+        "Supports noninteractive sudo, remote-file environment injection and bounded output. Use ssh_exec_batch for independent commands on one host. Use ssh_upload for existing local files. " +
+        "Returns structuredContent with exitCode, signal, timedOut, steps, elapsedMs, outputBytes and log metadata, plus legacy text. " +
         "On actions-only connections use action (fixed administrator-defined executable and arguments); other execution/file/session/forwarding channels are disabled. " +
         "Unrestricted execution has the SSH account's privileges; regex filters and path checks are not a sandbox. " +
         "A non-zero exit code is returned as the command's output followed by '[exit code] N' (not as a tool error).",
@@ -59,11 +59,12 @@ export const executeCommandInputSchema = {
           .describe(
             "Run through sudo -n -- sh -c. Requires passwordless permission to run the wrapper shell. env/sudo/remote-file injection are unavailable on connections with command filters.",
           ),
+        outputMode: z.enum(outputModes).optional().describe("Use headTail (default), head or tail to select what to keep above maxBytes. onError disables live previews, omits successful output and its log, and keeps failures with headTail limits. Capture limits still apply."),
         maxBytes: z
           .number().int().positive()
           .default(65536)
           .describe(
-            "Output payload budget in bytes (default: 65536); status and truncation notices are outside this budget. Keeps a UTF-8-safe head/tail and attempts to save full captured output locally. The connection's maxOutputBytes is a separate hard capture limit.",
+            "Output payload budget in bytes (default: 65536); status and truncation notices are outside this budget. Keeps UTF-8 boundaries and attempts to save full captured output locally. The connection's maxOutputBytes is a separate hard capture limit.",
           ),
         cwd: z.string().optional().describe("Working directory for command execution"),
         connectionName,
@@ -75,7 +76,7 @@ export const executeCommandInputSchema = {
           ),
       };
 
-export async function executeCommand({ resourceKey, action, command, script, steps, stopOnError, failFast, interpreter, sudo, maxBytes, cwd, env, envFromRemoteFiles, connectionName, timeoutMs }: z.infer<z.ZodObject<typeof executeCommandInputSchema>>, _extra?: unknown) {
+export async function executeCommand({ resourceKey, action, command, script, steps, stopOnError, failFast, interpreter, sudo, maxBytes, outputMode, cwd, env, envFromRemoteFiles, connectionName, timeoutMs }: z.infer<z.ZodObject<typeof executeCommandInputSchema>>, _extra?: unknown) {
       const sshManager = SSHConnectionManager.getInstance();
       const internalConnectionTimeoutMs = _extra && typeof _extra === 'object' && Number.isSafeInteger((_extra as {connectionTimeoutMs?: unknown}).connectionTimeoutMs)
         ? (_extra as {connectionTimeoutMs: number}).connectionTimeoutMs
@@ -107,16 +108,18 @@ export async function executeCommand({ resourceKey, action, command, script, ste
             interpreter,
             sudo: sudo ?? false,
             maxBytes: maxBytes ?? 65536,
+            ...(outputMode === undefined ? {} : {outputMode}),
           },
         );
         if (result.error) sshManager.activity?.log.markFailed();
         const isError = result.error !== null && !(result.completed && result.error.code === 'COMMAND_EXECUTION_ERROR');
         return {
-          content: [{ type: "text" as const, text: isError ? JSON.stringify(result.error, null, 2) : result.output }],
+          content: [{ type: "text" as const, text: isError ? JSON.stringify(result.error, null, 2) : result.outputSuppressed ? '[exit code] 0' : result.output }],
           structuredContent: result,
           ...(isError ? {isError: true} : {}),
         };
       } catch (error: unknown) {
+        sshManager.activity?.log.markFailed();
         const toolError = toToolError(error, "UNKNOWN_ERROR");
 
         Logger.handleError(toolError, "Failed to execute command");

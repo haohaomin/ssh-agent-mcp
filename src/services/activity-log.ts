@@ -9,7 +9,7 @@ export type ActivityRecord = {
   id: string; operation: string; source: 'mcp' | 'web' | 'monitor'; connectionName?: string;
   startedAt: string; updatedAt: string; finishedAt?: string; status: ActivityStatus;
   input: string; output: string; result?: string; diff?: string; truncated?: boolean;
-  sessionName?: string; sessionInstance?: string; jobId?: string; jobState?: string;
+  sessionName?: string; sessionInstance?: string; jobId?: string; jobState?: string; jobOutputBytes?: number;
 };
 const LIMIT = 24000;
 const MAX_RECORDS = 200;
@@ -25,6 +25,8 @@ export class ActivityLog {
   private lastPersist = 0;
   private closed = false;
   private pending = new Set<string>();
+  // Only evaluate the latest cumulative snapshot at the SSE refresh or on completion.
+  private previews = new Map<string, () => string>();
   storageError?: string;
 
   constructor(readonly file: string, private secrets: () => string[] = () => []) {
@@ -96,23 +98,41 @@ export class ActivityLog {
     const removed: string[] = [];
     while (this.records.length > MAX_RECORDS) {
       const index = this.records.findIndex(r => r.status !== 'running');
-      removed.push(this.records.splice(index < 0 ? 0 : index, 1)[0].id);
+      const evicted = this.records.splice(index < 0 ? 0 : index, 1)[0].id;
+      this.previews.delete(evicted);
+      this.pending.delete(evicted);
+      removed.push(evicted);
     }
     this.emit({ type: 'upsert', record: { ...record }, removed }); this.schedule();
     return record.id;
   }
   update(id: string, patch: Partial<ActivityRecord>, immediate = false) {
     const record = this.get(id); if (!record || this.closed) return;
+    if (immediate) this.capturePreview(record);
     Object.assign(record, this.clean(patch), { updatedAt: new Date().toISOString() });
     if (immediate) { this.pending.delete(id); this.emit({ type: 'upsert', record: { ...record } }); }
     else this.pending.add(id);
     this.schedule();
   }
-  outputReporter(): ((output: string) => void) | undefined {
+  private capturePreview(record: ActivityRecord) {
+    const read = this.previews.get(record.id);
+    if (!read) return;
+    this.previews.delete(record.id);
+    const output = read();
+    record.output = this.clean(this.text(output, true));
+    record.truncated = output.length > LIMIT;
+    record.updatedAt = new Date().toISOString();
+  }
+  outputReporter(): ((output: string | (() => string)) => void) | undefined {
     const active = context.getStore(); if (active?.log !== this) return;
     const record = this.get(active.id);
     if (!record || !['ssh_exec', 'web_command'].includes(record.operation)) return;
-    return output => this.update(active.id, { output: this.text(output, true), truncated: output.length > LIMIT });
+    return output => {
+      if (this.closed || record.status !== 'running' || !this.get(active.id)) return;
+      this.previews.set(active.id, typeof output === 'string' ? () => output : output);
+      this.pending.add(active.id);
+      this.schedule();
+    };
   }
   detail(patch: Partial<ActivityRecord>) {
     const active = context.getStore(); if (active?.log === this) this.update(active.id, patch);
@@ -147,7 +167,13 @@ export class ActivityLog {
     this.timer.unref();
   }
   flush(force = true) {
-    for (const id of this.pending) { const record = this.get(id); if (record) this.emit({ type: 'upsert', record: { ...record } }); }
+    for (const id of this.pending) {
+      const record = this.get(id);
+      if (record) {
+        this.capturePreview(record);
+        this.emit({ type: 'upsert', record: { ...record } });
+      }
+    }
     this.pending.clear();
     if (!this.dirty) return;
     if (!force && Date.now() - this.lastPersist < 1000) { this.schedule(); return; }

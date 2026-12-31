@@ -5,6 +5,7 @@ import { z } from "zod";
 import { SSHConnectionManager } from "../services/ssh-connection-manager.js";
 import { Logger } from "../utils/logger.js";
 import { ToolError, toToolError } from "../utils/tool-error.js";
+import { MAX_JOB_WAIT_MS } from "../utils/remote-jobs.js";
 
 
 function errorResult(error: unknown, context: string) {
@@ -92,6 +93,7 @@ export function registerJobTools(server: McpServer): void {
       inputSchema: {
         jobId: z.string().describe("Job id returned by ssh_job_start"),
         offsetBytes: z.number().int().nonnegative().optional().describe("Byte offset to read output from (optional)"),
+        waitMs: z.number().int().min(0).max(MAX_JOB_WAIT_MS).optional().describe("Wait remotely for job completion or, with offsetBytes, for new output. 0–30000 ms, default 0. Checks about once per second. Still running after the wait is a normal result."),
         tailBytes: z
           .number()
           .int()
@@ -107,9 +109,9 @@ export function registerJobTools(server: McpServer): void {
         connectionName,
       },
     },
-    async ({ jobId, offsetBytes, tailBytes, maxBytes, connectionName }) => {
+    async ({ jobId, offsetBytes, tailBytes, maxBytes, waitMs, connectionName }) => {
       try {
-        const status = await sshManager.jobStatusDetailed(jobId, {offset: offsetBytes, tailBytes, maxBytes}, connectionName);
+        const status = await sshManager.jobStatusDetailed(jobId, {offset: offsetBytes, tailBytes, maxBytes, waitMs}, connectionName);
         return {...textResult(status.output), structuredContent: status};
       } catch (error: unknown) {
         return errorResult(error, "Failed to read job status");

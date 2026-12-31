@@ -1,3 +1,4 @@
+import { cleanupOptions, listTransfers, cleanupTransfers } from '../services/transfer-store.js';
 import { redactValue } from '../utils/output-redaction.js';
 import { ActivityMonitor } from "../services/activity-monitor.js";
 import { z } from "zod";
@@ -87,7 +88,7 @@ export class WebUi {
         return await this.static(res, "index.html");
       }
       if (suffix.startsWith("/api/")) return await this.api(req, res, suffix);
-      if (req.method === "GET" && ['app.js', 'activity.js', 'ui-model.js', 'styles.css'].includes(suffix.slice(1))) return await this.static(res, suffix.slice(1));
+      if (req.method === "GET" && ['app.js', 'activity.js', 'transfers.js', 'ui-model.js', 'styles.css'].includes(suffix.slice(1))) return await this.static(res, suffix.slice(1));
       if (req.method === "GET" && suffix === "/favicon.svg") return await this.static(res, "favicon.svg");
       json(res, 404, { error: "Not found" });
     } catch (error) {
@@ -125,6 +126,16 @@ export class WebUi {
     const name = url.searchParams.get("connectionName") || undefined;
     const string = z.string().min(1);
     const sha = z.string().regex(/^[a-fA-F0-9]{64}$/);
+    if (suffix === "/api/transfers" && req.method === "GET") {
+      const params = Object.fromEntries([...url.searchParams].map(([key, value]) =>
+        [key, key === 'fileQuery' || key === 'sortBy' ? value : Number(value)]));
+      return json(res, 200, listTransfers(params));
+    }
+    if (suffix === "/api/transfers/cleanup" && req.method === "POST") {
+      const data = await readBody(z.object(cleanupOptions));
+      if (data.dryRun) return json(res, 200, cleanupTransfers(data));
+      return json(res, 200, await this.manager.activity!.log.run('web_transfer_cleanup', 'web', data, undefined, () => cleanupTransfers(data)));
+    }
     if (suffix === "/api/logs/cleanup" && req.method === "POST") {
       const data = await readBody(z.object({
         scope: z.enum(['sessions', 'exec', 'services']).default('sessions'),

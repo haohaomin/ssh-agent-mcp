@@ -83,21 +83,53 @@ for(const backend of ['ssh2','openssh'])test(`real SSH: inode editing, fanout fa
     assert.equal(batch.isError,true);assert.equal(batch.structuredContent.failed,3);assert.deepEqual(batch.structuredContent.results.map(r=>r.connectionName),['a','missing','b']);
     assert.deepEqual(batch.structuredContent.results.map(r=>r.exitCode),[1,null,1]);assert.equal(batch.structuredContent.results[1].started,false);
     const success=await invoke('ssh_exec_many',{targets:['b','a'],script:'printf ok',concurrency:1});assert.equal(success.structuredContent.succeeded,2);
+    const silentMany=await invoke('ssh_exec_many',{targets:['b','a'],outputMode:'onError',command:'printf hidden'});
+    assert.equal(silentMany.structuredContent.succeeded,2);
+    assert.ok(silentMany.structuredContent.results.every(r=>r.outputSuppressed&&r.outputBytes===6&&!r.output));
     const omitted=await invoke('ssh_exec',{command:'true'});assert.equal(omitted.isError,true);assert.equal(omitted.structuredContent.started,false);
 
     const response=await invoke('ssh_exec',{connectionName:'a',script:'cat "$KEY_FILE"; printf "\\n"; cat "$KEY_FILE" >&2; printf "\\n"; printf "%01000d" 0',env:{KEY_FILE:file},maxBytes:64});
     assert.ok(!JSON.stringify(response).includes(secret));assert.equal(response.structuredContent.exitCode,0);
     const full=fs.readFileSync(response.structuredContent.fullOutputPath,'utf8');assert.ok(full.includes('[REDACTED]'));assert.ok(!full.includes(secret));
     assert.equal(fs.statSync(response.structuredContent.fullOutputPath).mode&0o777,0o600);
+    const independent=await invoke('ssh_exec_batch',{connectionName:'a',commands:[
+      {command:'sleep 0.3; printf slow'},
+      {command:'printf 前面最后; exit 9',maxBytes:6,outputMode:'tail'},
+      {script:'cat "$KEY_FILE"',env:{KEY_FILE:file}},
+      {command:'printf partial!; sleep 2',timeoutMs:150},
+      {steps:['export LOCAL_ONLY=ok','printf %s "$LOCAL_ONLY"']},
+    ]});
+    assert.equal(independent.isError,true);
+    const {results,succeeded,failed}=independent.structuredContent;
+    assert.deepEqual([succeeded,failed],[3,2]);
+    assert.deepEqual(results.map(r=>r.exitCode),[0,9,0,null,0]);
+    assert.equal(results[0].output,'slow');assert.equal(results[1].outputBytes,12);
+    assert.match(results[1].output,/最后\n\[exit code\] 9$/);assert.ok(!results[1].output.includes('前面'));
+    assert.equal(fs.readFileSync(results[1].fullOutputPath,'utf8'),'前面最后\n[exit code] 9');
+    assert.equal(results[2].output,'[REDACTED]');assert.ok(!JSON.stringify(independent).includes(secret));
+    assert.equal(results[3].timedOut,true);assert.equal(results[3].failureStage,'execution');
+    assert.equal(results[3].outputBytes,8);assert.equal(results[4].steps[1].status,'succeeded');
+    assert.ok(results[0].elapsedMs>=250);
     const editor=await files.readText(file,'a');assert.equal(editor.redacted,true);assert.equal(editor.content,'[REDACTED]');
     await assert.rejects(files.replace(file,editor.content,editor.sha256,'a'),/whole-file replacement/);assert.equal(fs.readFileSync(file,'utf8'),secret);
     const read=await invoke('ssh_file_read',{connectionName:'a',remotePath:file});assert.ok(!JSON.stringify(read).includes(secret));
     const page=await invoke('ssh_file_read',{connectionName:'a',remotePath:file,offsetBytes:8,maxBytes:10});assert.ok(page.content[0].text.endsWith('[REDACTED]'));assert.ok(!page.content[0].text.includes(secret.slice(8,18)));
+    const background=await invoke('ssh_job_start',{connectionName:'a',command:'printf ready; sleep 2'});
+    const pendingId=background.structuredContent.jobId;
+    try {
+      const unchanged=await manager.unchangedJobs([
+        {jobId:pendingId,totalBytes:5},{jobId:pendingId,totalBytes:4},{jobId:'job-abcdefgh-0000',totalBytes:0},
+      ],'a');
+      assert.deepEqual([...unchanged],[0]);
+    } finally { await manager.jobKill(pendingId,'a'); }
     const job=await invoke('ssh_job_start',{connectionName:'a',command:`cat '${file}'`});
     const jobId=job.structuredContent.jobId;let status;
     for(let i=0;i<100;i++){status=(await invoke('ssh_job_status',{connectionName:'a',jobId})).structuredContent;if(status.state==='exited')break;await delay(20);}
     assert.equal(status.state,'exited');assert.ok(status.output.includes('[REDACTED]'));assert.ok(!status.output.includes(secret));
     const jobPage=await invoke('ssh_job_status',{connectionName:'a',jobId,offsetBytes:8,maxBytes:10});assert.ok(!jobPage.isError);assert.equal(jobPage.structuredContent.nextOffsetBytes,18);assert.ok(jobPage.structuredContent.output.endsWith('[REDACTED]'));
+    const eof=(await invoke('ssh_job_status',{connectionName:'a',jobId,offsetBytes:status.totalBytes,waitMs:5000})).structuredContent;
+    assert.equal(eof.state,'exited');assert.equal(eof.nextOffsetBytes,status.totalBytes);
+    assert.ok(!eof.output.includes(secret));assert.equal(eof.output.split('\n---\n')[1],'');
     const jobTail=await manager.jobStatus(jobId,{tailBytes:10,maxBytes:10},'a');assert.ok(jobTail.endsWith('[REDACTED]'));
     // Cumulative live frames must never publish a partial prefix or the final secret.
     const log=new ActivityLog(path.join(fixture.root,'activity'),()=>[]),frames=[];log.subscribe(e=>frames.push(JSON.stringify(e)));
@@ -115,6 +147,13 @@ for(const backend of ['ssh2','openssh'])test(`real SSH: inode editing, fanout fa
       assert.ok(!native.structuredContent.output.includes('Shared connection'));
       assert.ok(native.structuredContent.transportDiagnostics.some(d=>d.kind==='shared_connection_closed'));
     }
+    manager.reloadConfig({a:{...config,commandTemplate:undefined,executionPolicy:{
+      mode:'actions-only', actions:{greeting:{executable:'/bin/echo',args:['fixed-output']}},
+    }}});
+    const actions=await invoke('ssh_exec_batch',{connectionName:'a',commands:[{action:'greeting'},{command:'printf rejected'}]});
+    assert.equal(actions.structuredContent.results[0].output,'fixed-output');
+    assert.equal(actions.structuredContent.results[1].error.code,'EXECUTION_POLICY_DENIED');
+    assert.equal(actions.structuredContent.results[1].started,false);
   }finally{
     manager.disconnect();manager.setConfig({});await delay(100);
     if(oldState===undefined)delete process.env.SSH_AGENT_STATE_DIR;else process.env.SSH_AGENT_STATE_DIR=oldState;

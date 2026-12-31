@@ -1,6 +1,6 @@
 {
   "name": "ssh-agent-mcp",
-  "version": "0.1.0",
+  "version": "0.5.0",
   "description": "Unified SSH MCP server with OpenSSH config import, ssh2 sessions, files, jobs and forwarding",
   "main": "build/index.js",
   "type": "module",
@@ -10,6 +10,9 @@
   "scripts": {
     "postinstall": "node scripts/prepare-pty.js",
     "test": "node scripts/run-tests.js",
+    "bench:command-load": "npm run build && node scripts/benchmark-command-load.js",
+    "bench:commands": "npm run build && node scripts/benchmark-commands.js",
+    "bench:transfers": "npm run build && node scripts/benchmark-transfers.js",
     "test:watch": "node --test --watch test/**/*.test.js",
     "build": "node scripts/build.js",
     "prepublishOnly": "npm run build",

@@ -10,13 +10,13 @@ import {localSshd} from './helpers/local-sshd.js';
 import {importOpenSsh} from '../build/utils/openssh-import.js';
 import {shellQuote} from '../build/utils/shell.js';
 
-for(const backend of ['ssh2','openssh']) test(`all 33 tools through real MCP stdio and sshd (${backend})`, {timeout:60000}, async t=>{
+for(const backend of ['ssh2','openssh']) test(`all 36 tools through real MCP stdio and sshd (${backend})`, {timeout:60000}, async t=>{
   const fixture=await localSshd(t),root=fixture.root;
   const config=backend==='ssh2'?fixture.config:{...importOpenSsh(fixture.clientConfig).configs.fixture,allowedLocalPaths:[root],allowedRemotePaths:[root],pty:false};
   // Keep real remote job state within the disposable test directory.
   config.commandTemplate=`export HOME=${shellQuote(root)}; <command>`;
   const file=path.join(root,'servers.json');fs.writeFileSync(file,JSON.stringify({fixture:config}));
-  const transport=new StdioClientTransport({command:process.execPath,args:['build/index.js','--config-file',file],env:{...process.env,SSH_AGENT_STATE_DIR:path.join(root,'sessions')},stderr:'pipe'});
+  const transport=new StdioClientTransport({command:process.execPath,cwd:root,args:[path.resolve('build/index.js'),'--config-file',file],env:{...process.env,SSH_AGENT_STATE_DIR:path.join(root,'sessions')},stderr:'pipe'});
   const client=new Client({name:'full-live-audit',version:'1'});await client.connect(transport);
   const called=new Set(),forwards=[],jobs=[];let session=false;
   const invoke=async(name,args={},error=false)=>{
@@ -27,10 +27,20 @@ for(const backend of ['ssh2','openssh']) test(`all 33 tools through real MCP std
   const echo=net.createServer(socket=>{socket.on('error',()=>{});socket.pipe(socket);});await new Promise(r=>echo.listen(0,'127.0.0.1',r));
   const roundtrip=port=>new Promise((resolve,reject)=>{const socket=net.connect(port,'127.0.0.1',()=>socket.write('mcp-forward'));socket.setTimeout(3000,()=>socket.destroy(new Error('timeout')));socket.on('error',reject);socket.once('data',data=>{socket.destroy();resolve(data.toString());});});
   try{
-    const definitions=await client.listTools();assert.equal(definitions.tools.length,33);
+    const definitions=await client.listTools();assert.equal(definitions.tools.length,36);
     assert.match(await invoke('ssh_server_list'),/fixture/);
     assert.match(await invoke('ssh_exec_many',{targets:['fixture'],command:'printf fanout-ok'}),/fixture: exit 0/);
     assert.match(await invoke('ssh_exec',{command:'printf "%s|%s" "$TEST_ENV" "$PWD"',env:{TEST_ENV:'中文 value'},cwd:root}),new RegExp('中文 value\\|'+root));
+    const silent=await invoke('ssh_exec_batch',{commands:['printf omit-me',{command:'printf show-me',outputMode:'head'}],timeoutMs:2000,outputMode:'onError'});
+    assert.ok(!silent.includes('omit-me'));assert.match(silent,/show-me/);
+    const mixed=await invoke('ssh_exec_batch',{commands:['printf hidden','printf visible; exit 3'],outputMode:'onError'},true);
+    assert.ok(!mixed.includes('hidden'));assert.match(mixed,/visible\n\[exit code\] 3/);
+    const outputs=await invoke('ssh_exec_batch',{commands:[
+      {command:'printf "%s" "$VALUE"',env:{VALUE:'first'}},
+      {script:'printf "%s" "$VALUE"',env:{VALUE:'second'}},
+      {steps:['export TEMP_VALUE=last','printf "%s" "$TEMP_VALUE"']},
+    ]});
+    assert.match(outputs,/\[1\] exit 0[^]*first[^]*\[2\] exit 0[^]*second[^]*\[3\] exit 0[^]*last/);
     assert.match(await invoke('ssh_exec',{command:'printf failed; exit 7'}),/\[exit code\] 7/);
     assert.match(await invoke('ssh_exec',{script:'false\nprintf should-not-run',failFast:true,maxBytes:1}),/\[exit code\] 1$/);
     assert.match(await invoke('ssh_exec',{steps:['export STEP_VALUE=shared','printf %s "$STEP_VALUE"']}),/shared/);
@@ -56,13 +66,46 @@ for(const backend of ['ssh2','openssh']) test(`all 33 tools through real MCP std
     const local=path.join(root,'source'),uploaded=path.join(root,'uploaded'),downloaded=path.join(root,'downloaded');fs.mkdirSync(local);fs.mkdirSync(path.join(local,'nested'));fs.writeFileSync(path.join(local,'nested','binary'),Buffer.from([0,255,1,128,13,10]));
     await invoke('ssh_upload',{localPath:local,remotePath:uploaded});
     await invoke('ssh_download',{remotePath:uploaded,localPath:downloaded});
+    const auto=await json('ssh_download',{remotePath:path.join(uploaded,'nested','binary'),verifySha256:true});
+    assert.equal(auto.verified,true); assert.equal(auto.localPath,path.join(root,'transfers','binary'));
+    const another=await json('ssh_download',{remotePath:path.join(uploaded,'nested','binary')});
+    assert.notEqual(another.localPath,auto.localPath);
+    await invoke('ssh_download',{remotePath:path.join(uploaded,'nested','binary'),localPath:auto.localPath},true);
+    const sent=await json('ssh_upload',{localPath:auto.localPath,remotePath:path.join(root,'verified-copy'),resumable:true});
+    assert.equal(sent.sha256,auto.sha256);
+    const list=await json('ssh_transfer_list'); assert.equal(list.totalFiles,2); assert.equal(list.historyCount,5);
+    const plan=await json('ssh_transfer_cleanup',{maxAgeDays:0}); assert.equal(plan.candidates.length,2);
+    const cleaned=await json('ssh_transfer_cleanup',{maxAgeDays:0,dryRun:false,expectedPreview:plan.previewId});
+    assert.equal(cleaned.deleted.length,2);
     await invoke('ssh_file_transfer',{sourceConnectionName:'fixture',sourcePath:path.join(uploaded,'nested','binary'),destinationConnectionName:'fixture',destinationPath:uploaded+'.relayed'});
     assert.deepEqual(fs.readFileSync(path.join(downloaded,'nested','binary')),fs.readFileSync(path.join(local,'nested','binary')));
+    const batch=path.join(root,'many'), batchRemote=batch+'-remote', batchBack=batch+'-copy';
+    fs.mkdirSync(batch);fs.mkdirSync(path.join(batch,'ignored'));fs.writeFileSync(path.join(batch,'ignored','skip'),'skip');
+    fs.writeFileSync(path.join(batch,'skip.log'),'excluded');
+    for(let i=0;i<24;i++)fs.writeFileSync(path.join(batch,i+'.txt'),Buffer.alloc(128,i));
+    const batchUpload=await json('ssh_upload',{localPath:batch,remotePath:batchRemote,concurrency:4,exclude:['ignored','*.log']});
+    assert.equal(batchUpload.files,24);assert.equal(batchUpload.excluded,2);assert.equal(batchUpload.concurrency,4);
+    assert.equal(batchUpload.bytes,24*128);assert.ok(batchUpload.elapsedMs>=1);
+    assert(!fs.existsSync(path.join(batchRemote,'ignored')));
+    const batchDownload=await json('ssh_download',{localPath:batchBack,remotePath:batchRemote,concurrency:8,exclude:['0.txt']});
+    assert.equal(batchDownload.files,23);assert.equal(batchDownload.excluded,1);
+    assert(!fs.existsSync(path.join(batchBack,'0.txt')));
+    for(let i=1;i<24;i++)assert.deepEqual(fs.readFileSync(path.join(batchBack,i+'.txt')),Buffer.alloc(128,i));
+    const unchanged=await json('ssh_sync',{direction:'upload',engine:'sftp',localPath:batch,remotePath:batchRemote,exclude:['ignored','*.log'],maxActions:0});
+    assert.deepEqual(unchanged.actions,[]);assert.equal(unchanged.summary.excludedEntries,2);
     const sync=path.join(root,'sync target');fs.mkdirSync(sync);fs.writeFileSync(path.join(sync,'obsolete'),'obsolete');
     await invoke('ssh_sync',{localPath:local+'/',remotePath:sync+'/',direction:'upload',deleteExtra:true});assert.ok(fs.existsSync(path.join(sync,'obsolete')));
     await invoke('ssh_sync',{localPath:local+'/',remotePath:sync+'/',direction:'upload',deleteExtra:true,dryRun:false});assert.ok(!fs.existsSync(path.join(sync,'obsolete')));
     assert.deepEqual(fs.readFileSync(path.join(sync,'nested','binary')),fs.readFileSync(path.join(local,'nested','binary')));
     await invoke('ssh_sync',{engine:'sftp',localPath:local,remotePath:sync,direction:'download',dryRun:false});
+    const empty=path.join(root,'empty');fs.mkdirSync(empty);
+    const fresh={engine:'sftp',localPath:empty,remotePath:sync,direction:'download'};
+    const summary=await json('ssh_sync',{...fresh,maxActions:0});
+    assert.deepEqual(summary.actions,[]);assert(summary.actionsTruncated);assert.equal(summary.summary.files,1);
+    assert.equal(summary.summary.directories,1);assert.equal(summary.summary.bytes,6);
+    await invoke('ssh_sync',fresh);assert.deepEqual(fs.readdirSync(empty),[]);
+    await invoke('ssh_sync',{...fresh,dryRun:false});
+    assert.deepEqual(fs.readFileSync(path.join(empty,'nested','binary')),fs.readFileSync(path.join(local,'nested','binary')));
     await invoke('ssh_file_read',{remotePath:'/etc/passwd'},true);
     const started=await json('ssh_session_start',{sessionName:'audit',cols:90,rows:25,cwd:root,env:{SAVED:'保持状态'}});session=true;
     const reused=await json('ssh_session_ensure',{sessionName:'audit'});assert.equal(reused.pid,started.pid);
@@ -79,7 +122,9 @@ for(const backend of ['ssh2','openssh']) test(`all 33 tools through real MCP std
     await invoke('ssh_session_resize',{sessionName:'audit',cols:90,rows:25},true);
     assert.match(await invoke('ssh_session_log',{sessionName:'audit'}),/RESULT=保持状态/);
     const startJob=async command=>{const text=await invoke('ssh_job_start',{command,cwd:root,env:{JOB_ENV:'job-value'}});const id=/jobId: (\S+)/.exec(text)[1];jobs.push(id);return id;};
-    const completed=await startJob('printf "%s" "$JOB_ENV"');let status='';for(let i=0;i<50;i++){status=await invoke('ssh_job_status',{jobId:completed});if(status.includes('[state] exited'))break;await delay(20);}assert.match(status,/job-value/);assert.match(status,/\[state\] exited/);assert.match(status,/\[exit code\] 0/);
+    const completed=await startJob('sleep 0.3; printf "%s" "$JOB_ENV"');
+    const status=await invoke('ssh_job_status',{jobId:completed,waitMs:3000});
+    assert.match(status,/job-value/);assert.match(status,/\[state\] exited/);assert.match(status,/\[exit code\] 0/);
     assert.match(await invoke('ssh_job_list'),new RegExp(completed));
     const running=await startJob('sleep 30');await invoke('ssh_job_kill',{jobId:running});assert.match(await invoke('ssh_job_status',{jobId:running}),/killed|exited/);
     const forward=await json('ssh_forward_start',{remoteHost:'127.0.0.1',remotePort:echo.address().port});forwards.push(forward.forwardId);assert.equal(await roundtrip(forward.localPort),'mcp-forward');

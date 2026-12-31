@@ -18,6 +18,51 @@
 
 命令非零退出时，结果末尾包含 `[exit code] N`；连接失败和超时作为工具错误返回。`command`、`script`、`steps` 或受限模式的 `action` 必须且只能提供一个。环境变量通过 POSIX shell export 设置，值按字面量传递。
 
+### 单机批量执行
+
+在同一台机器上同时查看主机名、磁盘占用和某个项目的工作区状态，可以调用一次 `ssh_exec_batch`。
+
+```json
+{
+  "connectionName": "dev",
+  "commands": [
+    "hostname",
+    {"command": "df -h /", "timeoutMs": 5000},
+    {"command": "git status --short", "cwd": "/home/user/app", "maxBytes": 4096, "outputMode": "head"}
+  ],
+  "concurrency": 3,
+  "timeoutMs": 10000,
+  "maxTotalBytes": 16384
+}
+```
+
+- 字符串等价于只提供 `command` 的对象。批次的 `timeoutMs` 和 `outputMode` 为逐项默认值，单项可覆盖。上例中 `df` 的超时为 5 秒，其余两条为 10 秒。
+- 一次提交 1 到 16 项。每项沿用 `ssh_exec` 参数和权限检查，只在顶层指定连接。每项可单独用 `command`、`script`、`steps` 或管理员定义的 `action`。
+- 每项使用独立的 exec 通道。需要先后依赖或共享工作目录和变量时，使用 `ssh_exec.steps`。要把同一条命令发往多台机器，使用 [多机聚合执行](#多机聚合执行)。
+- 并发默认 4，范围 1 到 8，同时遵守连接的 `maxConcurrentChannels`。设为 1 会按顺序逐项执行，仍然使用独立通道。共享 shell 模式不支持这个工具。
+- `maxTotalBytes` 默认 64 KiB，上限 1 MiB。每项的正文预算取平均份额与自身 `maxBytes` 的较小值。退出状态、截断提示和日志路径另计。
+- 文本按编号列出每项的状态和输出。`structuredContent.results` 按输入顺序返回，`succeeded`、`failed` 和 `elapsedMs` 分别给出成功数、失败数和整批耗时。任一项失败或结果未知会标记整批 `isError: true`，其他项仍会尝试。各项共享底层连接，网络中断可能影响多项。工具不会自动重试或回滚。
+
+### 仅查看失败输出
+
+用 `ssh_exec_batch` 检查项目时，可以把输出模式设为 `onError`。例如下面两项使用同一目录中的独立进程。
+
+```json
+{
+  "connectionName": "dev",
+  "commands": [
+    {"command": "npm run lint", "cwd": "/home/user/app"},
+    {"command": "npm run typecheck", "cwd": "/home/user/app"}
+  ],
+  "outputMode": "onError",
+  "timeoutMs": 60000
+}
+```
+
+`ssh_exec` 和 `ssh_exec_many` 也支持此模式。退出码为 0 时省略标准输出和标准错误，包括警告。此时 `output` 为空，保留状态、耗时和正文大小，不创建完整输出日志。单条命令的兼容文本为 `[exit code] 0`。非零退出、信号、超时等错误按默认的首尾模式保留诊断，超出返回预算的捕获内容仍尝试写入本机日志。
+
+选择此模式会关闭本次命令在工作台的实时输出预览。工作台仍会记录输入、状态和失败结果。插件仍要接收远端输出才能判定执行结果，`maxOutputBytes` 捕获上限继续生效。
+
 ### 结构化执行结果
 
 `ssh_exec` 同时返回兼容旧客户端的 `content` 文本和符合 `outputSchema` 的 `structuredContent`。程序直接读取后者，不必解析 `[exit code]` 等日志文字。
@@ -27,6 +72,9 @@
 | `connectionName` | 实际选定的连接名 |
 | `failureStage` | 失败阶段：validation / preparation / connection / channel_open / execution；成功为 null |
 | `output` | 经过输出预算处理的文本，与旧格式一致 |
+| `elapsedMs` | 本次执行耗时，包含准备、连接、执行和输出处理，单位为毫秒 |
+| `outputBytes` | 截断前已捕获并脱敏的正文 UTF-8 字节数，含 stderr 分隔符，不含工具附加的退出状态或超时提示 |
+| `outputSuppressed` | `onError` 模式下成功执行时为 `true`，与超出预算的 `truncated` 分开记录 |
 | `started` / `completed` | 执行通道已接受请求 / 已收到退出状态或 shell 完成标记；不代表业务成功 |
 | `exitCode` / `signal` | SSH 通道或 shell 协议报告的状态；未知为 `null`，不会从正文推断 |
 | `timedOut` | 命令或通道打开超时；不是远端所有子进程已被杀死的证明 |
@@ -104,11 +152,11 @@ Python 未捕获异常会返回 traceback 和非零退出码，`sys.exit(N)` 保
 
 ### 输出预算与完整输出
 
-`ssh_exec.maxBytes` 默认 **65536 字节**，控制返回正文的大小，超限保留 UTF-8 完整字符边界上的头尾片段。退出码、信号、超时和截断提示不计入预算，即使预算很小也不会丢失执行状态。
+`ssh_exec.maxBytes` 默认 **65536 字节**，控制返回正文的大小，超限默认保留首尾片段（`outputMode: "headTail"`）。仅关心日志最后几行时可用 `"tail"`，仅需开头时用 `"head"`。三种模式都保留完整 UTF-8 字符边界。退出码、信号、超时和截断提示不计入预算，即使预算很小也不会丢失执行状态。
 
 完整捕获结果尝试保存到 **运行 MCP 服务的机器**上的状态目录 `exec-output/<随机标识>.log`，结构化字段 `fullOutputPath` 和文本中的 `full output: ...` 给出绝对路径；目录权限 `0700`，文件权限 `0600`。该文件不是远端文件，不使用 `ssh_file_read` 读取。落盘失败时保留正文片段和原执行状态，并显示 `full output unavailable`；不要因为保存失败重跑已经完成的部署。
 
-`maxBytes` 与连接配置的 `maxOutputBytes` 不同：后者默认 10 MiB，是捕获的硬上限，超过后关闭通道并返回 `OUTPUT_LIMIT_EXCEEDED`。落盘文件仅包含已捕获的输出及状态，不包含硬上限或超时之后未收到的输出。写入新的完整输出日志时自动清理 exec-output：保留 7 天、总量目标 512 MiB；本次新日志受保护，即使单文件超过目标也不立即删除。手动清理用 `ssh_session_log_cleanup(scope: "exec")`，默认预览。空闲时不定期唤醒清理，不清理远端 job 日志。返回文本和完整日志均可能包含命令主动打印的数据。
+`maxBytes` 与连接配置的 `maxOutputBytes` 不同：后者默认 10 MiB，是捕获的硬上限，超过后关闭通道并返回 `OUTPUT_LIMIT_EXCEEDED`。落盘文件仅包含已捕获的输出及状态，不包含硬上限或超时之后未收到的输出。写入新的完整输出日志时自动清理 exec-output：保留 7 天、总量目标 512 MiB；本次新日志受保护，即使单文件超过目标也不立即删除。`ssh_exec_batch` 和 `ssh_exec_many` 在整批写完后统一扫描一次。同一服务进程中的清理会跳过尚未完成的批次所创建的日志。手动清理用 `ssh_session_log_cleanup(scope: "exec")`，默认预览。空闲时不定期唤醒清理，不清理远端 job 日志。返回文本和完整日志均可能包含命令主动打印的数据。
 
 ### 从远端文件注入环境变量
 
@@ -139,10 +187,12 @@ Python 未捕获异常会返回 traceback 和非零退出码，`sys.exit(N)` 保
 启动结果的 `structuredContent` 包含 `connectionName`、`jobId`、`state: "accepted"`、`remoteLogPath` 和下一步操作。accepted 只表示启动包装程序已报告 PID，业务成功需查状态。任务脚本与输出保存在账户 HOME 的 `.ssh-mcp-jobs/<jobId>/`，新任务目录为 0700、文件为 0600；已有任务目录不会被覆盖。`env` 通过启动环境继承，`cwd` 设置任务目录；shell 脚本可用 `failFast`，Python 不接受该参数。后台脚本暂不支持 exec 的 `sudo`、远端密钥注入和 steps 参数。
 
 ```json
-{"connectionName":"dev","jobId":"job-abcdefgh-0000","offsetBytes":0,"maxBytes":65536}
+{"connectionName":"dev","jobId":"job-abcdefgh-0000","offsetBytes":0,"maxBytes":65536,"waitMs":10000}
 ```
 
 向 `ssh_job_status` 传入真实任务 ID，读取结构化 `state`、`exitCode`、`elapsedSeconds`、`offsetBytes`、`nextOffsetBytes`、`totalBytes` 和输出；下一轮使用 `nextOffsetBytes` 增量读取。状态来自工具协议元数据，不解析任务打印的 `[state]` 文本。状态包括 running / exited / killed / lost / not_found。脚本运行和日志保存在远端，MCP 重启或连接断开不要求重跑。
+
+`waitMs` 默认 0，立即查询。可在一次 SSH 请求中等待最多 30000 毫秒，远端约每秒检查一次。带 `offsetBytes` 时，有未读输出或任务结束就返回。省略偏移时会等待任务结束或等待期满，再按 `tailBytes` 取末尾输出。等待期满时仍可能返回 `running`，不会停止任务。远端只支持整数秒休眠时，不足一秒的部分可能按一秒等待。网络和检查本身也需要时间。
 
 启动包装调用出错时，若工具已分配 ID，会返回该 `jobId` 和 `state: "unknown"`，应先查询状态再决定后续操作。如果超时由客户端产生、根本没收到工具结果，仍需通过 `ssh_job_list` 核实，不能保证已知任务 ID。客户端请求超时与远端命令超时是不同层级，调大 `ssh_exec.timeoutMs` 不能绕过客户端上限。工具不自动重放有副作用的操作。
 
@@ -164,6 +214,55 @@ Python 未捕获异常会返回 traceback 和非零退出码，`sys.exit(N)` 保
 仅支持单个普通文件。默认最大 256 MiB，`maxBytes` 可调至 1 GiB；目标父目录须已存在。工具以 0600 创建随机临时文件，流式计算 SHA-256，重新读取目标临时文件核验，再原子发布。默认不覆盖，使用目标端 OpenSSH hardlink 扩展；`overwrite: true` 使用 posix-rename 扩展替换。扩展缺失会失败，不降级为不安全的覆盖操作。不会保留源文件权限、属主和时间戳。
 
 结果返回两端连接名、路径、字节数、摘要和 `published`。两端路径限制与 actions-only 策略均会检查。校验失败或发布前超时不会替换原目标；临时文件尽力清理，清理失败提示路径。网络断在发布阶段时，结果仍可能不确定，应检查目标后再重试。可选择下面的断点续传；暂不提供后台传输任务，客户端自身超时仍适用。
+
+## 本地传输与清理
+
+先用 `ssh_server_list` 查看 `localTransfers.directory` 和每个连接的 `allowedLocalPaths`。相对路径基于 MCP 服务工作目录。已有文件可直接用 `ssh_upload` 上传，允许目录没有改变。
+
+以下参数交给 `ssh_download`，将单个文件存入工作目录下的 `transfers/`，目录首次使用时自动创建。
+
+```json
+{"connectionName":"dev","remotePath":"/srv/export/report.zip","resumable":true}
+```
+
+- 自动选名时，若已有 `report.zip`，新文件会保存成 `report (1).zip` 等。返回的 `localPath` 是实际绝对路径。显式传入 `localPath` 时，默认拒绝覆盖已有文件。要替换请加 `overwrite: true`。普通下载先写临时文件，再按覆盖策略使用本地硬链接或重命名发布。
+- 普通上传保持原有默认覆盖行为。设置 `overwrite: false` 时使用独占创建，发生传输错误时可能留下写入中的文件。需要校验后再发布时用 `verifySha256: true`，此模式默认拒绝覆盖，上传目标端需支持 OpenSSH hardlink 扩展，设置 `overwrite: true` 时需支持 posix-rename。
+- 普通目录传输共享一个 SFTP 通道，最多 2,000 个文件，跳过符号链接。显式目标目录可以存在，覆盖策略逐文件生效。失败前已传完的文件会保留，整个目录没有事务回滚。SFTP 同步的两个根目录须存在，下载预览可以包含待建的多层子目录。
+- `verifySha256: true` 和 `resumable: true` 仅用于单个普通文件。两种模式都会读取目标临时文件并校验 SHA-256，增加读取流量。结果包括 `verified`、`sha256`、`bytes` 和 `resumedBytes`。校验模式要求文件大小准确且传输期间源文件保持稳定。
+- 续传需在首次调用中启用 `resumable: true`。中断后，若错误返回 `resumable: true`，先确认目标是否已发布。未发布时用原连接、原 `remotePath`、返回的 `localPath` 和 `transferId` 重试。插件会校验已传前缀，再传送余下内容。不要在多个进程中同时写入同一目标。错误发生在临时文件创建前，或客户端没收到 ID 时，可能需要重新开始。
+- 上传和下载的文本结果为 JSON，`structuredContent` 包含相同字段。文件内容不会进入工具参数或传输记录。中转文件、清理和记录按 MCP 工作目录共享。只在本机状态目录保存文件来源和传输元数据。
+
+### 并发传输与排除规则
+
+给 `ssh_upload` 或 `ssh_download` 传入目录时，可用 `concurrency` 设置同一通道中同时传输的文件数，默认 4，范围 1 到 8。服务器限制并发、磁盘压力大或需要按顺序传输时设为 1。遇到错误后停止分配新文件，等待已开始的文件完成或失败，再报告成功数。单个大文件仍使用原有的分块策略。
+
+下面的上传会跳过依赖目录、Git 元数据和日志。排除规则匹配相对路径或文件名，匹配到目录时跳过整棵子树。未指定规则时按原范围传输。排除只在传输目录时生效。
+
+```json
+{"connectionName":"dev","localPath":"transfers/site","remotePath":"/srv/site","concurrency":4,"exclude":["node_modules",".git","**/*.log"]}
+```
+
+结果的 `files` 和 `bytes` 是实际完成的文件数量和大小，`elapsedMs` 是本次耗时。目录结果另有 `concurrency`、`excluded`、`skipped`。被规则排除的整个目录计作一个条目，`skipped` 统计符号链接等非普通条目。
+
+### 查找中转文件
+
+在工作台打开「中转文件」即可查看本地文件和最近 1,000 次成功的上传、下载记录。也可用 `ssh_transfer_list`，通过 `fileOffset`、`fileLimit` 和 `historyOffset`、`historyLimit` 分别分页。文件列表不跟随符号链接。手动放入的文件、修改过的文件、未完成的临时文件和本服务正在传输的文件都会受到保护。旧版本散落在项目根目录的文件不会被迁移或删除。
+
+`fileQuery` 按相对路径进行不区分大小写的子串匹配，`sortBy` 可选 `newest`、`oldest` 或 `largest`。先筛选排序再分页，`matchedFiles` 返回匹配总数，`totalFiles` 和 `totalBytes` 表示整个目录。只看历史时设 `fileLimit: 0`，省去本地目录扫描并将三项文件统计置为空。筛选不影响历史记录和清理范围，网页搜索时隐藏整目录清理操作。
+
+下例查找占用空间最大的 10 个 ZIP 文件，省略传输历史。
+
+```json
+{"fileQuery":".zip","sortBy":"largest","fileLimit":10,"historyLimit":0}
+```
+
+`ssh_transfer_cleanup` 默认只预览。以下参数先选出超过 30 天的下载，再按修改时间从旧到新选取，直到预计占用不超过 512 MiB。受保护的文件仍计入总量，因此不一定能达到指定上限。仅提供容量时不按天数筛选，两个条件均省略时默认保留 30 天。填 `maxAgeDays: 0` 可预览全部可清理文件。
+
+```json
+{"maxAgeDays":30,"maxTotalBytes":536870912}
+```
+
+检查 `candidates` 和 `reclaimableBytes` 后，保留原条件，加上 `dryRun: false` 及 `expectedPreview`，值取自预览返回的 `previewId`。候选变化时需重新预览。只删除与下载记录匹配的普通文件，保留空目录和传输历史。没有定时自动删除。
 
 ## 文件读取与编辑
 
@@ -243,6 +342,12 @@ Python 未捕获异常会返回 traceback 和非零退出码，`sys.exit(N)` 保
 ```
 
 检查结果后，用相同参数并改成 `dryRun: false` 执行。`direction: "download"` 反向下载。`deleteExtra: true` 会删除目标多余内容，默认关闭；源目录末尾 `/` 遵循 rsync 语义，表示同步目录中的内容。
+
+SFTP 预览会汇总 `summary.files`、`summary.directories`、`summary.bytes`、`summary.unchangedFiles` 和 `summary.excludedEntries`。大目录可设 `maxActions: 0` 仅返回汇总，或给出大于零的值限制预览明细数。明细被截断时 `actionsTruncated` 为真。此参数只限制预览输出，执行时仍同步全部匹配项。
+
+```json
+{"connectionName":"dev","engine":"sftp","direction":"download","localPath":"transfers/site","remotePath":"/srv/site","dryRun":true,"maxActions":10}
+```
 
 默认 `engine: "rsync"`，两端需安装 rsync。支持块级差分、压缩、archive 元数据与部分扩展参数，所有者/组的保留受账户权限和系统支持影响。同步通过已有 SSH 连接传输。`engine: "sftp"` 可使用大小和修改时间进行文件级同步，两端根目录需存在；同时指定删除会切换到 rsync。
 
@@ -374,7 +479,7 @@ MCP 进程重启后可以复用同一 worker、shell 和环境。`ensure` 不重
 
 命令输出使用经过鉴权的 SSE 实时推送，约 200 ms 合并一次更新。后台任务与终端输出约每秒检查一次；网络、远端响应和任务数量会影响延迟。文件上传、下载、同步等操作会立即显示进行中，并在完成后显示结果；不提供逐字节传输进度。自动查询终端输出、服务器列表等网页轮询不会产生重复的操作条目。
 
-后台任务启动后，原记录会继续跟踪任务状态与末尾输出，直到退出、被停止或跟踪中断；关闭网页不影响服务端跟踪。SSH 连接不可用等情况会标记“跟踪中断”，不代表远端任务已停止。持久终端的输入单独记录，后续输出显示在共享会话记录中，不能将混合输入的输出精确归因到某条命令。
+后台任务启动后，工作台依据结构化状态跟踪进度。任务仍运行且输出字节数未变时，复用上次的日志片段。对于同一连接上已连续两次读到相同输出大小的任务，每次最多合并检查 16 个任务。检测到状态或输出大小变化时，逐个读取最新状态与日志。合并检查不可用时回到逐项查询。原记录会继续跟踪任务状态与末尾输出，直到退出、被停止或跟踪中断；关闭网页不影响服务端跟踪。SSH 连接不可用等情况会标记“跟踪中断”，不代表远端任务已停止。持久终端的输入单独记录，后续输出显示在共享会话记录中，不能将混合输入的输出精确归因到某条命令。
 
 记录默认位于 `~/.local/state/ssh-agent-mcp/activity-<配置标识>.json`，可通过已有环境变量 `SSH_AGENT_STATE_DIR` 改变状态目录；按配置的主机名、地址、端口和用户名区分历史文件。每份历史最多保留 200 条，超出后淘汰较早的已完成条目；全为运行状态时淘汰最早条目及其自动跟踪。单个文本字段约 24,000 字符，后台任务/终端自动跟踪保留约 16 KiB 尾部输出。写盘最多每秒一次，正常关闭会立即保存。写盘失败时保留内存中的待保存记录，并按同样频率自动重试；成功后网页清除存储错误提示。关闭时做最后一次保存尝试并停止重试；若磁盘仍不可写，未保存记录无法保留。异常断电可能丢失最近约一秒更新。重启后尚未完成的普通调用（包括终端读写请求）标为中断，远端任务和会话输出则尝试继续跟踪。会话输出按配置、PID 和启动时间识别实例；同名重建不会向旧记录追加新会话的输出。旧版历史缺少实例标识时停止跟踪，再次确保会话或发送输入后为当前实例建立新记录。
 
@@ -428,6 +533,8 @@ shared service 启动日志位于状态目录的 `services/` 下。每次启动�
   "maxTotalBytes": 65536
 }
 ```
+
+单个目标的超时优先采用 `perTargetTimeoutMs`，其次采用 `timeoutMs`，两者均省略时为 10000 毫秒。连接、打开通道和执行分别计时。用 `structuredContent.elapsedMs` 查看整批实际耗时。
 
 最多 16 个不重复目标，并发默认为 4、上限 8；`concurrency: 1` 串行执行。结果按输入顺序放在 `structuredContent.results`，各自包含实际连接名、退出码、失败阶段、步骤状态和完整日志路径。`succeeded`/`failed` 为汇总计数；任一目标失败或完成状态未知，整个结果 `isError: true`，其他目标仍会执行。没有自动重试或跨机回滚，不能把它当作部署事务。
 
